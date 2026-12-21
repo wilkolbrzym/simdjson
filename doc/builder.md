@@ -310,6 +310,16 @@ std::string json = simdjson::to_json(p);
 The `skip` annotation also affects deserialization: the field keeps its default value
 and any corresponding key in the input JSON is ignored.
 
+Inherited members are serialized as well. Public base classes are visited
+before the members of the derived class, in base-clause order and depth first.
+A base type is visited once: with a diamond its members are written once,
+through the first public path. In a non-virtual diamond the second base
+subobject is not written, and non-public bases are not serialized.
+Non-public members, declared by the class or by a public base, are serialized
+but not deserialized or accepted by `extract_from` or `extract_into`. Bit-field
+members are serialized but not deserialized or accepted by `extract_into`.
+`extract_from` accepts inherited members by their JSON keys.
+
 Other annotations, modelled after the Rust serde library, affect serialization:
 
 ```cpp
@@ -323,8 +333,10 @@ struct [[= simdjson::rename_all<simdjson::case_style::camel_case>]] Account {
 ```
 
 Enumerators can be renamed with `rename` (or `rename_all` on the enumeration), a
-structure annotated with `transparent` is serialized as its single data member, and the
-members of a member annotated with `flatten` are written in place of that member.
+structure annotated with `transparent` is serialized as its single data member and
+cannot have base classes, and the members of a member annotated with `flatten` are
+written in place of that member. A `transparent` annotation on a base class is
+ignored: its members are serialized as part of the derived structure.
 See [Customizing (de)serialization with annotations](basics.md#customizing-deserialization-with-annotations)
 for the complete list, including the annotations that only affect deserialization
 (`alias`, `default_value`, `default_from`, `deny_unknown_fields`).

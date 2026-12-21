@@ -1636,6 +1636,17 @@ the library looks at a simple structure like `Car` and
 maps it to parsing code. We call the default constructor,
 and then assign values to the public members.
 
+Inherited members are deserialized as well. Public base classes are visited
+before the derived members, in base-clause order and depth first. A base type
+is visited once: with a diamond its members are read through the first public
+path, and in a non-virtual diamond the second base subobject is not read from
+the JSON (it keeps its current value, the default for a fresh object).
+Non-public bases are not deserialized. Non-public and const members of public
+bases are serialized but not deserialized; `deny_unknown_fields` accepts their
+keys. Bit-field members are serialized but not deserialized, and
+`deny_unknown_fields` accepts their keys as well. `rename_all` on a base applies
+to that base's members, and `deny_unknown_fields` applies only to the annotated
+structure, not to derived classes.
 
 If a key is missing in the JSON document, an error is generated (`NO_SUCH_FIELD`),
 except if the attribute is of a type like `std::optional` (`simdjson::concepts::optional_type`).
@@ -1678,7 +1689,7 @@ applying `rename`, `rename_all` and `alias` (see
 [Customizing (de)serialization with annotations](#customizing-deserialization-with-annotations)).
 A requested name must match exactly one member that can be deserialized: a
 name that matches no member, or only a member marked `skip`,
-`skip_deserializing` or `const`, is a compile-time error. A member with
+`skip_deserializing`, `const`, or a bit-field, is a compile-time error. A member with
 aliases can be requested by any of its keys, and is then looked up under all of
 them. A requested member is read as `get()` would read it: its
 `with<Adapter>` deserializer is used, and when its JSON key is missing, a `default_value` or `default_from`
@@ -1842,7 +1853,9 @@ With `alias`, deserialization accepts other keys in addition to the regular
 key (serialization always uses the regular key). When the JSON object contains
 more than one of the names of a member, which one is used is unspecified.
 Two members of a structure cannot accept the same key (through `rename`, `alias`,
-`rename_all` or `flatten`): this is a compile-time error.
+`rename_all` or `flatten`): this is a compile-time error. For `extract_from`, the
+check covers the requested members and the members of a requested `flatten`
+member; duplicates among the other members are ignored.
 
 ```cpp
 struct Profile {
@@ -1896,19 +1909,23 @@ struct Settings {
   [[= simdjson::default_from<[] { return std::string("guest"); }>]] std::string user;
 };
 
-struct [[= simdjson::default_value]] Options { // every member is optional
+struct [[= simdjson::default_value]] Options { // every member declared here is optional
   bool verbose = false;
   int level = 1;
 };
 ```
 
+A structure-level `default_value` applies to the members the structure declares. It
+does not apply to inherited members: put `default_value` on the base class to make its
+members optional.
+
 ##### Rejecting unknown fields
 
 Keys that do not match any member are normally ignored. With `deny_unknown_fields`,
 they make deserialization fail with the `UNKNOWN_FIELD` error. The keys of members that
-are not deserialized (`skip`, `skip_deserializing`) are unknown. The keys of `const`
-and non-public members, which are serialized but cannot be deserialized, are ignored,
-so that a serialized structure parses back. Deserialization of such structures walks
+are not deserialized (`skip`, `skip_deserializing`) are unknown. The keys of `const`,
+non-public and bit-field members, which are serialized but cannot be deserialized, are
+ignored, so that a serialized structure parses back. Deserialization of such structures walks
 every field of the object and is somewhat slower.
 
 ```cpp
@@ -1923,6 +1940,9 @@ struct [[= simdjson::deny_unknown_fields]] Point {
 
 A structure annotated with `transparent` has exactly one data member (not counting
 `skip` members) and is (de)serialized as that member. It is useful for strong types.
+A transparent structure cannot have base classes. A `transparent` annotation on a
+base class is ignored: its members are (de)serialized as part of the derived
+structure.
 
 ```cpp
 struct [[= simdjson::transparent]] UserId { int64_t value; };

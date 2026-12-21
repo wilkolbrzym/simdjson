@@ -1,5 +1,6 @@
 #include "simdjson.h"
 #include "test_builder.h"
+#include <memory>
 #include <string>
 #include <optional>
 #include <vector>
@@ -44,6 +45,90 @@ struct ConditionalSkips {
   [[= simdjson::skip_serializing_if<simdjson::is_empty>]] std::string note = "";
   [[= simdjson::skip_serializing_if<is_zero>]] int count = 0;
   int always = 0;
+};
+
+struct FlattenPredicateInner {
+  int a = 0;
+  int b = 0;
+};
+inline int flatten_predicate_calls = 0;
+inline bool flatten_predicate_result = false;
+inline bool flatten_member_skip(const FlattenPredicateInner &) {
+  ++flatten_predicate_calls;
+  return flatten_predicate_result;
+}
+struct FlattenPredicateOuter {
+  [[= simdjson::flatten, = simdjson::skip_serializing_if<flatten_member_skip>]] FlattenPredicateInner inner{};
+  int tail = 0;
+};
+
+struct FlattenPredicateInnerA {
+  int a1 = 0;
+  int a2 = 0;
+};
+inline int flatten_predicate_calls_a = 0;
+inline bool flatten_predicate_result_a = false;
+inline bool flatten_member_skip_a(const FlattenPredicateInnerA &) {
+  ++flatten_predicate_calls_a;
+  return flatten_predicate_result_a;
+}
+struct FlattenPredicateInnerB {
+  int b1 = 0;
+};
+inline int flatten_predicate_calls_b = 0;
+inline bool flatten_predicate_result_b = false;
+inline bool flatten_member_skip_b(const FlattenPredicateInnerB &) {
+  ++flatten_predicate_calls_b;
+  return flatten_predicate_result_b;
+}
+struct TwoFlattenGroups {
+  [[= simdjson::flatten, = simdjson::skip_serializing_if<flatten_member_skip_a>]] FlattenPredicateInnerA first{};
+  [[= simdjson::flatten, = simdjson::skip_serializing_if<flatten_member_skip_b>]] FlattenPredicateInnerB second{};
+  int tail = 0;
+};
+
+struct NestedFlattenLeaf {
+  int value = 0;
+  [[= simdjson::skip_serializing_if<is_zero>]] int zero = 0;
+};
+inline int nested_flatten_inner_calls = 0;
+inline bool nested_flatten_inner_result = false;
+inline bool nested_flatten_inner_skip(const NestedFlattenLeaf &) {
+  ++nested_flatten_inner_calls;
+  return nested_flatten_inner_result;
+}
+struct NestedFlattenMid {
+  [[= simdjson::flatten, = simdjson::skip_serializing_if<nested_flatten_inner_skip>]] NestedFlattenLeaf leaf{};
+  int mid_value = 0;
+};
+inline int nested_flatten_outer_calls = 0;
+inline bool nested_flatten_outer_result = false;
+inline bool nested_flatten_outer_skip(const NestedFlattenMid &) {
+  ++nested_flatten_outer_calls;
+  return nested_flatten_outer_result;
+}
+struct NestedFlattenOuter {
+  [[= simdjson::flatten, = simdjson::skip_serializing_if<nested_flatten_outer_skip>]] NestedFlattenMid mid{};
+  int top_value = 0;
+};
+
+struct EmptyFlattenLeaf {};
+inline int empty_flatten_calls = 0;
+inline bool empty_flatten_skip(const EmptyFlattenLeaf &) {
+  ++empty_flatten_calls;
+  return false;
+}
+struct EmptyFlattenOuter {
+  [[= simdjson::flatten, = simdjson::skip_serializing_if<empty_flatten_skip>]] EmptyFlattenLeaf inner{};
+  int tail = 0;
+};
+
+struct FlattenWithOptionalInner {
+  std::optional<int> maybe{};
+  int required{};
+};
+struct FlattenWithOptionalOuter {
+  [[= simdjson::flatten]] FlattenWithOptionalInner inner{};
 };
 
 struct Settings {
@@ -164,6 +249,18 @@ struct UserPage {
   [[= simdjson::flatten]] Trace trace{};
 };
 
+struct CollidingFlattenInner {
+  int inner = 0;
+  int other = 0;
+};
+struct CollidingFlattenOuter {
+  [[= simdjson::flatten]] CollidingFlattenInner inner{};
+};
+
+struct AliasSameAsPrimary {
+  [[= simdjson::alias<"x">]] int x = 0;
+};
+
 struct [[= simdjson::deny_unknown_fields]] StrictPage {
   int id = 0;
   [[= simdjson::flatten]] Pagination page{};
@@ -215,6 +312,10 @@ struct [[= simdjson::transparent]] YesNo {
   [[= simdjson::with<yes_no>]] bool value = false;
 };
 
+struct [[= simdjson::transparent]] TransparentNode {
+  std::unique_ptr<TransparentNode> next{};
+};
+
 #if SIMDJSON_EXCEPTIONS
 struct throwing_adapter {
   static void serialize(simdjson::builder::string_builder &, const int &) {
@@ -224,6 +325,22 @@ struct throwing_adapter {
 
 struct WithThrowingAdapter {
   [[= simdjson::with<throwing_adapter>]] int value = 0;
+};
+
+bool explode_if_one(int v) {
+  if (v == 1) { throw std::runtime_error("predicate failure"); }
+  return false;
+}
+
+// The with<yes_no> member puts the type on the checked string_builder path:
+// an exception from the skip_serializing_if predicate must reach the caller.
+struct WithThrowingPredicate {
+  [[= simdjson::with<yes_no>]] bool enabled = false;
+  [[= simdjson::skip_serializing_if<explode_if_one>]] int value = 1;
+};
+
+struct BoundedThrowingPredicate {
+  [[= simdjson::skip_serializing_if<explode_if_one>]] int value = 1;
 };
 #endif // SIMDJSON_EXCEPTIONS
 
@@ -784,6 +901,11 @@ bool extract_flatten_test() {
   ASSERT_EQUAL(t.trace.span_id, "s1");
   ASSERT_EQUAL(t.page.limit, 0); // not requested
   ASSERT_ERROR((extract_as<"page">(R"({"limit":10})", t)), simdjson::NO_SUCH_FIELD);
+  FlattenWithOptionalOuter optional{};
+  optional.inner.maybe = 5;
+  ASSERT_SUCCESS((extract_as<"inner">(R"({"required":3})", optional)));
+  ASSERT_EQUAL(optional.inner.required, 3);
+  ASSERT_FALSE(optional.inner.maybe.has_value());
 #endif
   TEST_SUCCEED();
 }
@@ -903,6 +1025,184 @@ bool throwing_adapter_test() {
   TEST_SUCCEED();
 }
 
+bool throwing_skip_serializing_if_test() {
+  TEST_START();
+#if SIMDJSON_STATIC_REFLECTION && SIMDJSON_EXCEPTIONS
+  static_assert(!simdjson::builder::bound_detail::is_bounded_v<WithThrowingPredicate>,
+                "the checked string_builder path must be used");
+  static_assert(simdjson::builder::bound_detail::is_bounded_v<BoundedThrowingPredicate>,
+                "the bounded path must be used");
+  auto catches_runtime_error = [](const auto &value) {
+    bool caught = false;
+    try {
+      std::string out;
+      simdjson::error_code error = simdjson::to_json(value).get(out);
+      (void)error;
+    } catch (const std::runtime_error &) {
+      caught = true;
+    }
+    return caught;
+  };
+  WithThrowingPredicate checked;
+  ASSERT_TRUE(catches_runtime_error(checked));
+  BoundedThrowingPredicate bounded;
+  ASSERT_TRUE(catches_runtime_error(bounded));
+#endif
+  TEST_SUCCEED();
+}
+
+bool transparent_recursive_test() {
+  TEST_START();
+#if SIMDJSON_STATIC_REFLECTION
+  TransparentNode node{};
+  node.next = std::make_unique<TransparentNode>();
+  std::string out;
+  ASSERT_SUCCESS(simdjson::to_json(node).get(out));
+  ASSERT_EQUAL(out, "null");
+  TransparentNode parsed{};
+  ASSERT_SUCCESS(parse_as("null", parsed));
+  ASSERT_TRUE(parsed.next == nullptr);
+#endif
+  TEST_SUCCEED();
+}
+
+bool flatten_member_name_collision_test() {
+  TEST_START();
+#if SIMDJSON_STATIC_REFLECTION
+  CollidingFlattenOuter original;
+  original.inner.inner = 1;
+  original.inner.other = 2;
+  std::string out;
+  ASSERT_SUCCESS((simdjson::extract_from<"inner">(original).get(out)));
+  ASSERT_EQUAL(out, R"({"inner":1,"other":2})");
+  CollidingFlattenOuter parsed{};
+  ASSERT_SUCCESS((extract_as<"inner">(R"({"inner":1,"other":2})", parsed)));
+  ASSERT_EQUAL(parsed.inner.inner, 1);
+  ASSERT_EQUAL(parsed.inner.other, 2);
+
+  AliasSameAsPrimary alias_same{};
+  alias_same.x = 3;
+  ASSERT_SUCCESS((simdjson::extract_from<"x">(alias_same).get(out)));
+  ASSERT_EQUAL(out, R"({"x":3})");
+  AliasSameAsPrimary alias_parsed{};
+  ASSERT_SUCCESS((extract_as<"x">(R"({"x":3})", alias_parsed)));
+  ASSERT_EQUAL(alias_parsed.x, 3);
+#endif
+  TEST_SUCCEED();
+}
+
+bool flatten_predicate_group_test() {
+  TEST_START();
+#if SIMDJSON_STATIC_REFLECTION
+  FlattenPredicateOuter outer;
+  outer.inner.a = 1;
+  outer.inner.b = 2;
+  outer.tail = 3;
+  flatten_predicate_result = false;
+  flatten_predicate_calls = 0;
+  std::string out;
+  ASSERT_SUCCESS(simdjson::to_json(outer).get(out));
+  ASSERT_EQUAL(flatten_predicate_calls, 1);
+  ASSERT_EQUAL(out, R"({"a":1,"b":2,"tail":3})");
+  flatten_predicate_result = true;
+  flatten_predicate_calls = 0;
+  ASSERT_SUCCESS(simdjson::to_json(outer).get(out));
+  ASSERT_EQUAL(flatten_predicate_calls, 1);
+  ASSERT_EQUAL(out, R"({"tail":3})");
+  flatten_predicate_result = false;
+  flatten_predicate_calls = 0;
+  ASSERT_SUCCESS((simdjson::extract_from<"inner">(outer).get(out)));
+  ASSERT_EQUAL(flatten_predicate_calls, 1);
+  ASSERT_EQUAL(out, R"({"a":1,"b":2})");
+  flatten_predicate_result = true;
+  flatten_predicate_calls = 0;
+  ASSERT_SUCCESS((simdjson::extract_from<"inner">(outer).get(out)));
+  ASSERT_EQUAL(flatten_predicate_calls, 1);
+  ASSERT_EQUAL(out, R"({})");
+
+  TwoFlattenGroups groups;
+  groups.first.a1 = 11;
+  groups.first.a2 = 12;
+  groups.second.b1 = 21;
+  groups.tail = 31;
+  flatten_predicate_result_a = false;
+  flatten_predicate_result_b = false;
+  flatten_predicate_calls_a = 0;
+  flatten_predicate_calls_b = 0;
+  ASSERT_SUCCESS(simdjson::to_json(groups).get(out));
+  ASSERT_EQUAL(out, R"({"a1":11,"a2":12,"b1":21,"tail":31})");
+  ASSERT_EQUAL(flatten_predicate_calls_a, 1);
+  ASSERT_EQUAL(flatten_predicate_calls_b, 1);
+  flatten_predicate_result_a = true;
+  flatten_predicate_calls_a = 0;
+  flatten_predicate_calls_b = 0;
+  ASSERT_SUCCESS(simdjson::to_json(groups).get(out));
+  ASSERT_EQUAL(out, R"({"b1":21,"tail":31})");
+  ASSERT_EQUAL(flatten_predicate_calls_a, 1);
+  ASSERT_EQUAL(flatten_predicate_calls_b, 1);
+  flatten_predicate_result_a = false;
+  flatten_predicate_result_b = true;
+  flatten_predicate_calls_a = 0;
+  flatten_predicate_calls_b = 0;
+  ASSERT_SUCCESS(simdjson::to_json(groups).get(out));
+  ASSERT_EQUAL(out, R"({"a1":11,"a2":12,"tail":31})");
+  ASSERT_EQUAL(flatten_predicate_calls_a, 1);
+  ASSERT_EQUAL(flatten_predicate_calls_b, 1);
+  flatten_predicate_result_b = false;
+  flatten_predicate_calls_a = 0;
+  flatten_predicate_calls_b = 0;
+  ASSERT_SUCCESS((simdjson::extract_from<"tail">(groups).get(out)));
+  ASSERT_EQUAL(out, R"({"tail":31})");
+  ASSERT_EQUAL(flatten_predicate_calls_a, 1);
+  ASSERT_EQUAL(flatten_predicate_calls_b, 1);
+
+  NestedFlattenOuter nested;
+  nested.mid.leaf.value = 5;
+  nested.mid.leaf.zero = 0;
+  nested.mid.mid_value = 6;
+  nested.top_value = 7;
+  nested_flatten_outer_result = false;
+  nested_flatten_inner_result = false;
+  nested_flatten_outer_calls = 0;
+  nested_flatten_inner_calls = 0;
+  ASSERT_SUCCESS(simdjson::to_json(nested).get(out));
+  ASSERT_EQUAL(out, R"({"value":5,"mid_value":6,"top_value":7})");
+  ASSERT_EQUAL(nested_flatten_outer_calls, 1);
+  ASSERT_EQUAL(nested_flatten_inner_calls, 1);
+  nested_flatten_inner_result = true;
+  nested_flatten_outer_calls = 0;
+  nested_flatten_inner_calls = 0;
+  ASSERT_SUCCESS(simdjson::to_json(nested).get(out));
+  ASSERT_EQUAL(out, R"({"mid_value":6,"top_value":7})");
+  ASSERT_EQUAL(nested_flatten_outer_calls, 1);
+  ASSERT_EQUAL(nested_flatten_inner_calls, 1);
+  nested_flatten_inner_result = false;
+  nested_flatten_outer_result = true;
+  nested_flatten_outer_calls = 0;
+  nested_flatten_inner_calls = 0;
+  ASSERT_SUCCESS(simdjson::to_json(nested).get(out));
+  ASSERT_EQUAL(out, R"({"top_value":7})");
+  ASSERT_EQUAL(nested_flatten_outer_calls, 1);
+  ASSERT_EQUAL(nested_flatten_inner_calls, 0);
+
+  EmptyFlattenOuter empty;
+  empty.tail = 9;
+  empty_flatten_calls = 0;
+  ASSERT_SUCCESS(simdjson::to_json(empty).get(out));
+  ASSERT_EQUAL(out, R"({"tail":9})");
+  ASSERT_EQUAL(empty_flatten_calls, 1);
+  empty_flatten_calls = 0;
+  ASSERT_SUCCESS((simdjson::extract_from<"tail">(empty).get(out)));
+  ASSERT_EQUAL(out, R"({"tail":9})");
+  ASSERT_EQUAL(empty_flatten_calls, 1);
+  empty_flatten_calls = 0;
+  ASSERT_SUCCESS((simdjson::extract_from<"inner">(empty).get(out)));
+  ASSERT_EQUAL(out, R"({})");
+  ASSERT_EQUAL(empty_flatten_calls, 1);
+#endif
+  TEST_SUCCEED();
+}
+
 bool run_all() {
   return rename_serialize_test()
       && rename_deserialize_test()
@@ -935,7 +1235,11 @@ bool run_all() {
       && escaped_keys_test()
       && deny_unknown_fields_roundtrip_test()
       && transparent_adapter_test()
-      && throwing_adapter_test();
+      && throwing_adapter_test()
+      && throwing_skip_serializing_if_test()
+      && transparent_recursive_test()
+      && flatten_member_name_collision_test()
+      && flatten_predicate_group_test();
 }
 
 } // namespace annotation_tests

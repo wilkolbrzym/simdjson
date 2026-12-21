@@ -25,10 +25,15 @@
  * Structure (container) annotations:
  *
  *   [[= simdjson::rename_all<simdjson::case_style::camel_case>]]  rename every member
- *   [[= simdjson::default_value]]              no missing key is an error
+ *   [[= simdjson::default_value]]              a missing key is not an error
  *   [[= simdjson::deny_unknown_fields]]        unknown keys are a deserialization error
  *   [[= simdjson::transparent]]                (de)serialize as the single member
  *
+ * A structure-level default_value applies to the members the structure declares,
+ * not to inherited members: put default_value on the base class to default its
+ * members. A transparent structure must not have base classes. rename_all on a
+ * base renames that base's members; deny_unknown_fields applies only to the
+ * annotated structure.
  * Enumeration annotations: rename_all on the enumeration, rename and alias on the
  * enumerators (e.g., `enum class color { red [[= simdjson::rename<"RED">]] };`).
  *
@@ -169,7 +174,8 @@ inline constexpr detail::is_empty_t is_empty{};
 // Usage: [[= simdjson::default_value]] int port = 8080;
 // When the key is missing from the JSON input, the member is left untouched
 // (with get<T>(), it keeps its default member initializer) instead of reporting
-// NO_SUCH_FIELD. Applied to a structure, it applies to all of its members.
+// NO_SUCH_FIELD. Applied to a structure, it applies to the members the
+// structure declares, not to inherited members.
 inline constexpr detail::default_value_tag default_value{};
 
 // Usage: [[= simdjson::default_from<make_port>]] int port;
@@ -333,12 +339,13 @@ consteval std::vector<std::string_view> json_key_names(std::meta::info entity) {
 }
 
 // Whether extract_into (deserializing) or extract_from (serializing) may use
-// data member `mem`: public, not skipped in that direction, and non-const when
-// deserializing.
+// data member `mem`: public, not skipped in that direction, and non-const and
+// not a bit-field when deserializing (a bit-field cannot bind to a reference).
 consteval bool is_extractable_member(std::meta::info mem, bool deserializing) {
   if (!std::meta::is_public(mem) || has_annotation(mem, ^^skip_tag)) { return false; }
   if (deserializing) {
-    return !std::meta::is_const(mem) && !has_annotation(mem, ^^skip_deserializing_tag);
+    return !std::meta::is_const(mem) && !std::meta::is_bit_field(mem)
+        && !has_annotation(mem, ^^skip_deserializing_tag);
   }
   return !has_annotation(mem, ^^skip_serializing_tag);
 }
@@ -369,6 +376,7 @@ consteval requested_key_result requested_json_key(std::meta::info entity) {
 inline void flatten_requires_a_member_that_is_not_a_reference() {}
 inline void flatten_requires_a_member_of_class_type() {}
 inline void transparent_requires_exactly_one_data_member() {}
+inline void transparent_requires_no_base_classes() {}
 inline void flatten_requires_a_member_deserialized_member_by_member() {}
 #endif
 
@@ -394,23 +402,203 @@ consteval std::meta::info flattened_type(std::meta::info mem) {
   return type;
 }
 
-// Append the names that extract_into (deserializing) or extract_from accept for
-// the extractable members of `type`: the JSON keys and aliases of its members
-// and, for a flattened member, its own name followed by those of its members.
-consteval void append_extractable_names(std::meta::info type, bool deserializing, std::vector<std::string_view> &names) {
-  for (std::meta::info mem : std::meta::nonstatic_data_members_of(type, std::meta::access_context::unchecked())) {
-    if (!is_extractable_member(mem, deserializing)) { continue; }
-    for (std::string_view name : json_key_names(mem)) { names.push_back(name); }
-    if (has_annotation(mem, ^^flatten_tag)) {
-      append_extractable_names(flattened_type(mem), deserializing, names);
+// The qualification of a type name up to and including its last `::`.
+consteval std::string_view type_scope_prefix(std::string_view name) {
+  std::size_t pos = name.rfind("::");
+  return pos == std::string_view::npos ? std::string_view{} : name.substr(0, pos + 2);
+}
+
+consteval std::string relative_type_name(std::meta::info type, std::string_view root_scope) {
+  std::string_view name = std::meta::display_string_of(type);
+  if (!root_scope.empty() && name.size() > root_scope.size()
+      && name.substr(0, root_scope.size()) == root_scope) {
+    return std::string(name.substr(root_scope.size()));
+  }
+  return std::string(name);
+}
+
+// The fully qualified name of a member_path<...>: the root type followed by
+// each base type or member step.
+consteval std::string member_path_name(std::meta::info type, std::meta::info path) {
+  std::string_view root_display = std::meta::display_string_of(type);
+  std::string name(root_display);
+  std::string_view root_scope = type_scope_prefix(root_display);
+  for (std::meta::info arg : std::meta::template_arguments_of(path)) {
+    std::meta::info step = std::meta::extract<std::meta::info>(arg);
+    name += "::";
+    if (std::meta::is_nonstatic_data_member(step)) {
+      if (std::meta::has_identifier(step)) {
+        name += std::meta::identifier_of(step);
+      } else {
+        name += std::meta::display_string_of(step);
+      }
+    } else {
+      name += relative_type_name(std::meta::dealias(std::meta::type_of(step)), root_scope);
     }
   }
+  return name;
+}
+
+// Append the names accepted for the extractable members of `type` and its
+// public bases. Public bases first, in base-clause order and depth first, each
+// base type once; non-public bases are skipped and not marked visited, so a
+// public path to the same base type still contributes its members. A flattened
+// member starts its own hierarchy. When labels is not null, it receives the
+// qualified member name of each key.
+consteval void append_extractable_names(std::meta::info type, bool deserializing,
+                                        std::vector<std::string_view> &names,
+                                        std::vector<std::string> *labels,
+                                        std::vector<std::meta::info> &visited_bases,
+                                        const std::string &owner,
+                                        std::string_view root_scope) {
+  for (std::meta::info base : std::meta::bases_of(type, std::meta::access_context::unchecked())) {
+    if (!std::meta::is_public(base)) { continue; }
+    std::meta::info base_type = std::meta::dealias(std::meta::type_of(base));
+    bool already_visited = false;
+    for (std::meta::info visited : visited_bases) {
+      if (visited == base_type) { already_visited = true; break; }
+    }
+    if (already_visited) { continue; }
+    visited_bases.push_back(base_type);
+    std::string base_owner;
+    if (labels) {
+      base_owner = owner + "::";
+      base_owner += relative_type_name(base_type, root_scope);
+    }
+    append_extractable_names(base_type, deserializing, names, labels, visited_bases,
+                             labels ? base_owner : owner, root_scope);
+  }
+  for (std::meta::info mem : std::meta::nonstatic_data_members_of(type, std::meta::access_context::unchecked())) {
+    if (!is_extractable_member(mem, deserializing)) { continue; }
+    std::vector<std::string_view> member_names;
+    for (std::string_view name : json_key_names(mem)) {
+      bool repeated = false;
+      for (std::string_view previous : member_names) { repeated = repeated || previous == name; }
+      if (!repeated) { member_names.push_back(name); }
+    }
+    std::string label;
+    if (labels) {
+      label = owner + "::";
+      if (std::meta::has_identifier(mem)) {
+        label += std::meta::identifier_of(mem);
+      } else {
+        label += std::meta::display_string_of(mem);
+      }
+    }
+    if (has_annotation(mem, ^^flatten_tag)) {
+      std::vector<std::string_view> flattened_names;
+      std::vector<std::string> flattened_labels;
+      std::vector<std::meta::info> flattened_bases;
+      append_extractable_names(flattened_type(mem), deserializing, flattened_names,
+                               labels ? &flattened_labels : nullptr, flattened_bases,
+                               labels ? label : owner, root_scope);
+      // A flattened member's own key selects all of its fields, so when it is
+      // also the key of one of those fields it is one accepted request key.
+      for (std::string_view name : member_names) {
+        bool in_flattened = false;
+        for (std::string_view nested : flattened_names) { in_flattened = in_flattened || nested == name; }
+        if (!in_flattened) {
+          names.push_back(name);
+          if (labels) { labels->push_back(label); }
+        }
+      }
+      names.insert(names.end(), flattened_names.begin(), flattened_names.end());
+      if (labels) { labels->insert(labels->end(), flattened_labels.begin(), flattened_labels.end()); }
+    } else {
+      names.insert(names.end(), member_names.begin(), member_names.end());
+      if (labels) {
+        for (size_t i = 0; i < member_names.size(); ++i) { labels->push_back(label); }
+      }
+    }
+  }
+}
+
+// Append the JSON keys and aliases accepted for `type` and its public bases;
+// for a flattened member, its own name followed by those of its members.
+consteval void append_extractable_names(std::meta::info type, bool deserializing,
+                                        std::vector<std::string_view> &names,
+                                        std::vector<std::string> &labels) {
+  std::string_view root_display = std::meta::display_string_of(type);
+  std::vector<std::meta::info> visited_bases;
+  append_extractable_names(type, deserializing, names, &labels, visited_bases,
+                           std::string(root_display), type_scope_prefix(root_display));
+}
+
+consteval void append_extractable_names(std::meta::info type, bool deserializing,
+                                        std::vector<std::string_view> &names) {
+  std::string_view root_display = std::meta::display_string_of(type);
+  std::vector<std::meta::info> visited_bases;
+  append_extractable_names(type, deserializing, names, nullptr, visited_bases, std::string{},
+                           type_scope_prefix(root_display));
+}
+
+// The single data member of a structure annotated with transparent: the only
+// member that is not annotated with skip.
+consteval std::meta::info transparent_member(std::meta::info type) {
+  if (!std::meta::bases_of(type, std::meta::access_context::unchecked()).empty()) {
+#if defined(__cpp_exceptions)
+    throw std::meta::exception(u8"simdjson::transparent requires a structure without base classes", type);
+#else
+    transparent_requires_no_base_classes();
+#endif
+  }
+  std::vector<std::meta::info> members;
+  for (std::meta::info mem : std::meta::nonstatic_data_members_of(type, std::meta::access_context::unchecked())) {
+    if (!has_annotation(mem, ^^skip_tag)) { members.push_back(mem); }
+  }
+  if (members.size() != 1) {
+#if defined(__cpp_exceptions)
+    throw std::meta::exception(u8"simdjson::transparent requires exactly one data member (not counting skipped members)", type);
+#else
+    transparent_requires_exactly_one_data_member();
+#endif
+  }
+  return members[0];
+}
+
+// True when a bit-field that deserialization skips declares `name` as an
+// accepted key.
+consteval bool has_bit_field_key(std::meta::info type, std::string_view name,
+                                 std::vector<std::meta::info> &visited_bases) {
+  for (std::meta::info base : std::meta::bases_of(type, std::meta::access_context::unchecked())) {
+    if (!std::meta::is_public(base)) { continue; }
+    std::meta::info base_type = std::meta::dealias(std::meta::type_of(base));
+    bool already_visited = false;
+    for (std::meta::info visited : visited_bases) {
+      if (visited == base_type) { already_visited = true; break; }
+    }
+    if (already_visited) { continue; }
+    visited_bases.push_back(base_type);
+    if (has_bit_field_key(base_type, name, visited_bases)) { return true; }
+  }
+  for (std::meta::info mem : std::meta::nonstatic_data_members_of(type, std::meta::access_context::unchecked())) {
+    if (!std::meta::is_public(mem) || has_annotation(mem, ^^skip_tag)
+        || has_annotation(mem, ^^skip_deserializing_tag)) { continue; }
+    if (std::meta::is_bit_field(mem)) {
+      if (std::meta::is_const(mem)) { continue; }
+      for (std::string_view key : json_key_names(mem)) {
+        if (key == name) { return true; }
+      }
+    } else if (has_annotation(mem, ^^flatten_tag) && is_extractable_member(mem, true)) {
+      std::vector<std::meta::info> flattened_bases;
+      if (has_bit_field_key(flattened_type(mem), name, flattened_bases)) { return true; }
+    }
+  }
+  return false;
+}
+
+consteval bool has_bit_field_key(std::meta::info type, std::string_view name) {
+  std::vector<std::meta::info> visited_bases;
+  return has_bit_field_key(type, name, visited_bases);
 }
 
 // True when each of Requested is accepted by exactly one extractable member of
 // `type` (see append_extractable_names).
 template <constevalutil::fixed_string... Requested>
 consteval bool requested_json_keys_match_members(std::meta::info type, bool deserializing) {
+  if (has_annotation(type, ^^transparent_tag)) {
+    (void)transparent_member(type);
+  }
   std::vector<std::string_view> accepted;
   append_extractable_names(type, deserializing, accepted);
   std::string_view requested[] = {Requested.view()...};
@@ -424,21 +612,45 @@ consteval bool requested_json_keys_match_members(std::meta::info type, bool dese
   return true;
 }
 
-// The single data member of a structure annotated with transparent: the only
-// member that is not annotated with skip.
-consteval std::meta::info transparent_member(std::meta::info type) {
-  std::vector<std::meta::info> members;
-  for (std::meta::info mem : std::meta::nonstatic_data_members_of(type, std::meta::access_context::unchecked())) {
-    if (!has_annotation(mem, ^^skip_tag)) { members.push_back(mem); }
+// The static_assert message for requested_json_keys_match_members, naming the
+// first requested key that does not match exactly one member.
+template <constevalutil::fixed_string... Requested>
+consteval std::string requested_json_keys_error_message(std::meta::info type, bool deserializing) {
+  std::string message = deserializing
+      ? "extract_into: a requested field name does not match exactly one member of T (after rename, alias and skip)"
+      : "extract_from: a requested field name does not match exactly one member of T (after rename, alias and skip)";
+  std::vector<std::string_view> accepted;
+  std::vector<std::string> labels;
+  append_extractable_names(type, deserializing, accepted, labels);
+  std::string_view requested[] = {Requested.view()...};
+  for (std::string_view name : requested) {
+    size_t matches = 0;
+    for (std::string_view key : accepted) {
+      if (key == name) { matches++; }
+    }
+    if (matches != 1) {
+      message += ": key \"";
+      message.append(name.data(), name.size());
+      if (matches == 0) {
+        message += "\" matches no member";
+        if (deserializing && has_bit_field_key(type, name)) {
+          message += " (bit-field members cannot be deserialized)";
+        }
+      } else {
+        message += "\" matches more than one member (";
+        bool first_candidate = true;
+        for (size_t i = 0; i < accepted.size(); ++i) {
+          if (accepted[i] != name) { continue; }
+          if (!first_candidate) { message += ", "; }
+          message += labels[i];
+          first_candidate = false;
+        }
+        message += ")";
+      }
+      break;
+    }
   }
-  if (members.size() != 1) {
-#if defined(__cpp_exceptions)
-    throw std::meta::exception(u8"simdjson::transparent requires exactly one data member (not counting skipped members)", type);
-#else
-    transparent_requires_exactly_one_data_member();
-#endif
-  }
-  return members[0];
+  return message;
 }
 
 } // namespace detail

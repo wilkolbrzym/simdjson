@@ -449,18 +449,22 @@ constexpr bool user_defined_type = (std::is_class_v<T>
 // deserialize_struct_scan and keys_fit_selector below).
 namespace key_selector_reflection_detail {
 
-// A member participates if it is public, non-const, and not annotated with skip
-// or skip_deserializing.
+// A member participates if it is public, non-const, not a bit-field (a
+// bit-field cannot bind to a reference), and not annotated with skip or
+// skip_deserializing.
 consteval bool is_eligible_member(std::meta::info mem) {
-  return !std::meta::is_const(mem) && std::meta::is_public(mem)
+  return !std::meta::is_const(mem) && !std::meta::is_bit_field(mem) && std::meta::is_public(mem)
       && !simdjson::detail::has_annotation(mem, ^^simdjson::detail::skip_tag)
       && !simdjson::detail::has_annotation(mem, ^^simdjson::detail::skip_deserializing_tag);
 }
 
-// A field is a data member reached from T through a chain of members: usually a
-// direct member of T (a path of length one), or a member of a member annotated
-// with flatten (the members of a flattened structure are fields of the enclosing
-// one). A field is identified by the type member_path<m1, m2, ..., leaf>.
+// A field is a data member reached from T through a chain of base specifiers
+// and members: usually a direct member of T (a path of length one), a member
+// inherited from a public base, or a member of a member annotated with flatten
+// (the members of a flattened structure are fields of the enclosing one). A
+// field is identified by the type member_path<step, ..., leaf>, where a step is
+// a base specifier or a data member. Splicing a base specifier yields the base
+// subobject, so member_path::get chains through bases unchanged.
 template <std::meta::info First, std::meta::info... Rest>
 struct member_path {
   // The data member holding the value; its annotations drive (de)serialization.
@@ -478,14 +482,48 @@ struct member_path {
   }
 };
 
+// A chain of base specifiers, used to reach the base subobjects of T in
+// traversal order (see public_base_paths).
+template <std::meta::info First, std::meta::info... Rest>
+struct base_path {
+  template <typename T>
+  static simdjson_inline constexpr auto &get(T &obj) noexcept {
+    if constexpr (sizeof...(Rest) == 0) {
+      return obj.[:First:];
+    } else {
+      return base_path<Rest...>::get(obj.[:First:]);
+    }
+  }
+};
+
 // True when T can be flattened: a structure deserialized member by member (not
 // a string, a container, an optional, a smart pointer, ...).
 template <typename T>
 constexpr bool flattenable_type = user_defined_type<T> && !concepts::string_view_keyed_map<T>
     && !concepts::container_but_not_string<T> && !concepts::smart_pointer<T>;
 
+// Collect the fields: public bases first, in base-clause order and depth first,
+// then the type's own data members in declaration order. A base type is visited
+// once (first occurrence wins, so a non-virtual diamond uses the first path);
+// non-public bases are skipped and not marked visited, so a public path to the
+// same base type still contributes its members. Each flattened member starts
+// its own hierarchy: it is a separate object, not a base subobject.
 consteval void append_eligible_fields(std::meta::info type, std::vector<std::meta::info> &prefix,
-                                      std::vector<std::meta::info> &fields) {
+                                      std::vector<std::meta::info> &fields,
+                                      std::vector<std::meta::info> &visited_bases) {
+  for (std::meta::info base : std::meta::bases_of(type, std::meta::access_context::unchecked())) {
+    if (!std::meta::is_public(base)) { continue; }
+    std::meta::info base_type = std::meta::dealias(std::meta::type_of(base));
+    bool already_visited = false;
+    for (std::meta::info visited : visited_bases) {
+      if (visited == base_type) { already_visited = true; break; }
+    }
+    if (already_visited) { continue; }
+    visited_bases.push_back(base_type);
+    prefix.push_back(std::meta::reflect_constant(base));
+    append_eligible_fields(base_type, prefix, fields, visited_bases);
+    prefix.pop_back();
+  }
   for (std::meta::info mem : std::meta::nonstatic_data_members_of(type, std::meta::access_context::unchecked())) {
     if (!is_eligible_member(mem)) { continue; }
     prefix.push_back(std::meta::reflect_constant(mem));
@@ -498,7 +536,8 @@ consteval void append_eligible_fields(std::meta::info type, std::vector<std::met
         simdjson::detail::flatten_requires_a_member_deserialized_member_by_member();
 #endif
       }
-      append_eligible_fields(flattened, prefix, fields);
+      std::vector<std::meta::info> flattened_bases;
+      append_eligible_fields(flattened, prefix, fields, flattened_bases);
     } else {
       fields.push_back(std::meta::substitute(^^member_path, prefix));
     }
@@ -506,15 +545,50 @@ consteval void append_eligible_fields(std::meta::info type, std::vector<std::met
   }
 }
 
-// The fields of `type` that participate in deserialization, in declaration order
-// (the fields of a flattened member take its place). A field's position in this
-// list is its "field index" below.
+// The fields of `type` that participate in deserialization, in the order of
+// append_eligible_fields (the fields of a flattened member take its place). A
+// field's position in this list is its "field index" below.
 consteval std::vector<std::meta::info> eligible_fields(std::meta::info type) {
   std::vector<std::meta::info> prefix;
   std::vector<std::meta::info> fields;
-  append_eligible_fields(type, prefix, fields);
+  std::vector<std::meta::info> visited_bases;
+  append_eligible_fields(type, prefix, fields, visited_bases);
   return fields;
 }
+
+// Append a base_path per public base subobject of `type`, in the same order and
+// with the same deduplication as append_eligible_fields (a base after its own
+// bases so that its members follow the fields it inherits).
+consteval void append_public_base_paths(std::meta::info type, std::vector<std::meta::info> &prefix,
+                                        std::vector<std::meta::info> &paths,
+                                        std::vector<std::meta::info> &visited_bases) {
+  for (std::meta::info base : std::meta::bases_of(type, std::meta::access_context::unchecked())) {
+    if (!std::meta::is_public(base)) { continue; }
+    std::meta::info base_type = std::meta::dealias(std::meta::type_of(base));
+    bool already_visited = false;
+    for (std::meta::info visited : visited_bases) {
+      if (visited == base_type) { already_visited = true; break; }
+    }
+    if (already_visited) { continue; }
+    visited_bases.push_back(base_type);
+    prefix.push_back(std::meta::reflect_constant(base));
+    append_public_base_paths(base_type, prefix, paths, visited_bases);
+    paths.push_back(std::meta::substitute(^^base_path, prefix));
+    prefix.pop_back();
+  }
+}
+
+consteval std::vector<std::meta::info> public_base_paths(std::meta::info type) {
+  std::vector<std::meta::info> prefix;
+  std::vector<std::meta::info> paths;
+  std::vector<std::meta::info> visited_bases;
+  append_public_base_paths(type, prefix, paths, visited_bases);
+  return paths;
+}
+
+// One base_path<...> type reflection for every public base subobject of T.
+template <typename T>
+inline constexpr auto cached_public_base_paths = std::define_static_array(public_base_paths(^^T));
 
 // The data member at the end of a field path.
 consteval std::meta::info field_leaf(std::meta::info path) {
@@ -574,37 +648,104 @@ consteval std::vector<std::size_t> accepted_key_fields_for_type() {
 template <typename T>
 inline constexpr auto cached_accepted_key_fields = std::define_static_array(accepted_key_fields_for_type<T>());
 
-// True when T or one of its data members carries an annotation. Without
-// annotations the keys are the C++ identifiers: unique by construction and made
-// only of characters that JSON does not escape, so the key checks below can
-// take their fast path.
+// True when T has a public base class. Inherited members can repeat an
+// identifier (`struct D : B { int x; }` hides `B::x`), so the identifier-only
+// fast paths below cannot assume that keys are distinct when T has a public
+// base. A non-public base contributes no fields, so it does not affect the keys.
 template <typename T>
-consteval bool type_has_annotations() {
-  if (!std::meta::annotations_of(^^T).empty()) { return true; }
-  for (std::meta::info mem : std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked())) {
+consteval bool type_has_public_base() {
+  for (std::meta::info base : std::meta::bases_of(^^T, std::meta::access_context::unchecked())) {
+    if (std::meta::is_public(base)) { return true; }
+  }
+  return false;
+}
+
+template <typename T>
+inline constexpr bool type_has_public_base_v = type_has_public_base<T>();
+
+// True when T, a public base, or a data member of either carries an annotation.
+// Without annotations in the public hierarchy the keys are the C++ identifiers,
+// made only of characters that JSON does not escape and with no aliases.
+// Flatten implies an annotation on the flattened member, so the flattened type
+// need not be inspected separately. Uniqueness still needs type_has_public_base.
+consteval bool type_or_public_bases_have_annotations(std::meta::info type,
+                                                     std::vector<std::meta::info> &visited_bases) {
+  if (!std::meta::annotations_of(type).empty()) { return true; }
+  for (std::meta::info base : std::meta::bases_of(type, std::meta::access_context::unchecked())) {
+    if (!std::meta::is_public(base)) { continue; }
+    std::meta::info base_type = std::meta::dealias(std::meta::type_of(base));
+    bool already_visited = false;
+    for (std::meta::info visited : visited_bases) {
+      if (visited == base_type) { already_visited = true; break; }
+    }
+    if (already_visited) { continue; }
+    visited_bases.push_back(base_type);
+    if (type_or_public_bases_have_annotations(base_type, visited_bases)) { return true; }
+  }
+  for (std::meta::info mem : std::meta::nonstatic_data_members_of(type, std::meta::access_context::unchecked())) {
     if (!std::meta::annotations_of(mem).empty()) { return true; }
   }
   return false;
 }
 
 template <typename T>
+consteval bool type_has_annotations() {
+  std::vector<std::meta::info> visited_bases;
+  return type_or_public_bases_have_annotations(^^T, visited_bases);
+}
+
+template <typename T>
 inline constexpr bool type_has_annotations_v = type_has_annotations<T>();
 
-// True when no two eligible fields of T accept the same key. Otherwise one JSON
-// key would have to fill several members: this is reported at compile time.
-template <typename T>
-consteval bool accepted_keys_are_distinct() {
-  if constexpr (!type_has_annotations_v<T>) {
-    // Member identifiers are unique within a type.
-    return true;
-  }
-  std::vector<const char *> keys = accepted_keys_for_type<T>();
-  for (std::size_t i = 0; i < keys.size(); ++i) {
-    for (std::size_t j = i + 1; j < keys.size(); ++j) {
-      if (std::string_view(keys[i]) == std::string_view(keys[j])) { return false; }
+// A repeated JSON key among the eligible fields of a structure, with the first
+// and second field paths that accept it.
+struct duplicate_accepted_key {
+  bool found;
+  const char *key;
+  std::meta::info type;
+  std::meta::info first_path;
+  std::meta::info second_path;
+};
+
+template <class Fields>
+consteval duplicate_accepted_key find_duplicate_accepted_key(
+    std::meta::info type, const Fields &fields) {
+  struct seen_key {
+    const char *key;
+    std::meta::info path;
+  };
+  std::vector<seen_key> seen;
+  for (std::meta::info path : fields) {
+    std::meta::info leaf = field_leaf(path);
+    for (const char *key : accepted_keys_of(leaf)) {
+      for (const seen_key &previous : seen) {
+        if (std::string_view(previous.key) == std::string_view(key)) {
+          return {true, key, type, previous.path, path};
+        }
+      }
+      seen.push_back({key, path});
     }
   }
-  return true;
+  return {false, nullptr, type, std::meta::info{}, std::meta::info{}};
+}
+
+template <typename T>
+consteval duplicate_accepted_key duplicate_accepted_key_of() {
+  if constexpr (!type_has_annotations_v<T> && !type_has_public_base_v<T>) {
+    // Direct member identifiers are unique within a type.
+    return {false, nullptr, ^^T, std::meta::info{}, std::meta::info{}};
+  }
+  return find_duplicate_accepted_key(^^T, cached_eligible_fields<T>);
+}
+
+consteval std::string duplicate_accepted_key_message(const duplicate_accepted_key &duplicate) {
+  if (!duplicate.found) { return {}; }
+  return std::string("two members of structure ") +
+      std::string(std::meta::display_string_of(duplicate.type)) + " (" +
+      simdjson::detail::member_path_name(duplicate.type, duplicate.first_path) + " and " +
+      simdjson::detail::member_path_name(duplicate.type, duplicate.second_path) +
+      ") accept the same JSON key \"" + std::string(duplicate.key) +
+      "\" (check rename, alias, rename_all and flatten, including inherited members and base classes)";
 }
 
 // True when some accepted key of T is written with escape sequences in JSON (a
@@ -700,10 +841,10 @@ using selector_for = typename [: std::meta::substitute(
 // compile.
 template <typename T>
 consteval bool keys_fit_selector() {
-  if constexpr (!type_has_annotations_v<T>) {
-    // Without annotations the keys are the member identifiers: unique, and
-    // made only of characters the selector accepts. Only its length limits can
-    // reject them.
+  if constexpr (!type_has_annotations_v<T> && !type_has_public_base_v<T>) {
+    // Without annotations or public bases the keys are the member identifiers:
+    // unique, and made only of characters the selector accepts. Only its length
+    // limits can reject them.
     if (cached_eligible_fields<T>.size() > 255) { return false; }
     for (std::meta::info path : cached_eligible_fields<T>) {
       if (std::meta::identifier_of(field_leaf(path)).size() > 63) { return false; }
@@ -877,7 +1018,7 @@ consteval bool type_hooks_are_noexcept() {
     return type_hooks_are_noexcept<std::remove_cvref_t<std::ranges::range_value_t<T>>, T, Visiting...>();
   } else if constexpr (user_defined_type<T> && !nothrow_custom_deserializable<T, SIMDJSON_IMPLEMENTATION::ondemand::value>) {
     bool hooks_noexcept = true;
-    template for (constexpr auto path : std::define_static_array(eligible_fields(^^T))) {
+    template for (constexpr auto path : cached_eligible_fields<T>) {
       hooks_noexcept = hooks_noexcept && member_hooks_are_noexcept<[: path :]::leaf, T, Visiting...>();
     }
     return hooks_noexcept;
@@ -886,13 +1027,46 @@ consteval bool type_hooks_are_noexcept() {
   }
 }
 
-// extract_into: deserialize the members of `out` requested by FieldNames, or
-// all of them when All, looking up their keys in `source` (a document or an
-// object). Requesting a flattened member requests all of its members; they are
-// read from `source`, like the other members. A member with aliases is looked up
-// under all of its keys, whichever one was requested.
+// A repeated accepted key among the fields selected by FieldNames, including
+// all the fields under a requested flatten member.
+template <typename T, constevalutil::fixed_string... FieldNames>
+consteval duplicate_accepted_key find_selected_duplicate_accepted_key() {
+  struct seen_key {
+    const char *key;
+    std::meta::info path;
+  };
+  std::vector<seen_key> seen;
+  for (std::meta::info path : cached_eligible_fields<T>) {
+    bool selected = false;
+    for (std::meta::info arg : std::meta::template_arguments_of(path)) {
+      std::meta::info step = std::meta::extract<std::meta::info>(arg);
+      if (std::meta::is_nonstatic_data_member(step)
+          && simdjson::detail::requested_json_key<FieldNames...>(step).found) {
+        selected = true;
+        break;
+      }
+    }
+    if (!selected) { continue; }
+    for (const char *key : accepted_keys_of(field_leaf(path))) {
+      for (const seen_key &previous : seen) {
+        if (std::string_view(previous.key) == std::string_view(key)) {
+          return {true, key, ^^T, previous.path, path};
+        }
+      }
+      seen.push_back({key, path});
+    }
+  }
+  return {false, nullptr, ^^T, std::meta::info{}, std::meta::info{}};
+}
+
 template <bool All, constevalutil::fixed_string... FieldNames, typename Source, typename T>
-simdjson_warn_unused simdjson_inline error_code extract_members(Source &source, T &out) noexcept(false) {
+simdjson_warn_unused simdjson_inline error_code extract_members(Source &source, T &out) noexcept(false);
+
+// Extract the data members declared directly by T (not inherited ones),
+// recursing into flattened members. `out` may be a base subobject of the
+// object that extract_into was called on.
+template <bool All, constevalutil::fixed_string... FieldNames, typename Source, typename T>
+simdjson_warn_unused simdjson_inline error_code extract_declared_members(Source &source, T &out) noexcept(false) {
   template for (constexpr auto mem : std::define_static_array(
       std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()))) {
     if constexpr (simdjson::detail::is_extractable_member(mem, true)) {
@@ -936,7 +1110,7 @@ simdjson_warn_unused simdjson_inline error_code extract_members(Source &source, 
           if (error == NO_SUCH_FIELD) { error = source.find_field_unordered(std::string_view(key)).get(field_value); }
         }
         if (error == NO_SUCH_FIELD) {
-          if constexpr (!All && concepts::optional_type<decltype(out.[:mem:])> && !has_default<mem>()) {
+          if constexpr (concepts::optional_type<decltype(out.[:mem:])> && !has_default<mem>()) {
             out.[:mem:].reset();
           } else {
             SIMDJSON_TRY(on_missing_member<mem>(out.[:mem:]));
@@ -950,6 +1124,27 @@ simdjson_warn_unused simdjson_inline error_code extract_members(Source &source, 
     }
   };
   return SUCCESS;
+}
+
+// extract_into: deserialize the members of `out` requested by FieldNames, or
+// all of them when All, looking up their keys in `source` (a document or an
+// object). Public base subobjects are visited first, in traversal order (see
+// public_base_paths), then the members declared by T; so inherited members are
+// extracted like direct ones, including flatten members inside bases. Requesting
+// a flattened member requests all of its members; they are read from `source`,
+// like the other members. A member with aliases is looked up under all of its
+// keys, whichever one was requested.
+template <bool All, constevalutil::fixed_string... FieldNames, typename Source, typename T>
+simdjson_warn_unused simdjson_inline error_code extract_members(Source &source, T &out) noexcept(false) {
+  if constexpr (!All) {
+    constexpr duplicate_accepted_key duplicate = find_selected_duplicate_accepted_key<T, FieldNames...>();
+    static_assert(!duplicate.found, duplicate_accepted_key_message(duplicate));
+  }
+  template for (constexpr auto base_path_type : cached_public_base_paths<T>) {
+    auto &base_out = [:base_path_type:]::get(out);
+    SIMDJSON_TRY((extract_declared_members<All, FieldNames...>(source, base_out)));
+  }
+  return extract_declared_members<All, FieldNames...>(source, out);
 }
 
 // Ordered, per-field deserialization: one obj[key] lookup per eligible field
@@ -977,12 +1172,25 @@ simdjson_warn_unused error_code deserialize_struct_ordered(
   return SUCCESS;
 }
 
-// Appends the JSON keys that serialization writes for members of `type` that
+// Append the JSON keys that serialization writes for members of `type` that
 // deserialization cannot assign (const or non-public members, directly or
 // through flatten). `all` is true inside a flattened member that is itself
-// unassignable. Keys of skip_deserializing members are not included: they are
-// unknown keys, as documented.
-consteval void append_unassignable_keys(std::meta::info type, bool all, std::vector<const char *> &keys) {
+// unassignable. Same base traversal as serialization; non-public bases are
+// skipped, so their keys are unknown. Keys of skip_deserializing members are
+// not included: they are unknown keys, as documented.
+consteval void append_unassignable_keys(std::meta::info type, bool all, std::vector<const char *> &keys,
+                                        std::vector<std::meta::info> &visited_bases) {
+  for (std::meta::info base : std::meta::bases_of(type, std::meta::access_context::unchecked())) {
+    if (!std::meta::is_public(base)) { continue; }
+    std::meta::info base_type = std::meta::dealias(std::meta::type_of(base));
+    bool already_visited = false;
+    for (std::meta::info visited : visited_bases) {
+      if (visited == base_type) { already_visited = true; break; }
+    }
+    if (already_visited) { continue; }
+    visited_bases.push_back(base_type);
+    append_unassignable_keys(base_type, all, keys, visited_bases);
+  }
   for (std::meta::info mem : std::meta::nonstatic_data_members_of(type, std::meta::access_context::unchecked())) {
     if (simdjson::detail::has_annotation(mem, ^^simdjson::detail::skip_tag)
         || simdjson::detail::has_annotation(mem, ^^simdjson::detail::skip_serializing_tag)
@@ -991,7 +1199,8 @@ consteval void append_unassignable_keys(std::meta::info type, bool all, std::vec
     }
     bool unassignable = all || !is_eligible_member(mem);
     if (simdjson::detail::has_annotation(mem, ^^simdjson::detail::flatten_tag)) {
-      append_unassignable_keys(simdjson::detail::flattened_type(mem), unassignable, keys);
+      std::vector<std::meta::info> flattened_bases;
+      append_unassignable_keys(simdjson::detail::flattened_type(mem), unassignable, keys, flattened_bases);
     } else if (unassignable) {
       keys.push_back(std::define_static_string(simdjson::detail::json_key_name(mem)));
     }
@@ -1000,7 +1209,8 @@ consteval void append_unassignable_keys(std::meta::info type, bool all, std::vec
 
 consteval std::vector<const char *> unassignable_keys(std::meta::info type) {
   std::vector<const char *> keys;
-  append_unassignable_keys(type, false, keys);
+  std::vector<std::meta::info> visited_bases;
+  append_unassignable_keys(type, false, keys, visited_bases);
   return keys;
 }
 
@@ -1075,6 +1285,8 @@ template <typename T, typename ValT>
 error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
   if constexpr (key_selector_reflection_detail::is_transparent<T>()) {
     constexpr auto mem = simdjson::detail::transparent_member(^^T);
+    static_assert(!std::meta::is_bit_field(mem),
+                  "simdjson::transparent requires a data member that is not a bit-field for deserialization");
     if constexpr (std::is_same_v<std::remove_cvref_t<ValT>, SIMDJSON_IMPLEMENTATION::ondemand::object>) {
       // We were handed an object: only a structure can be deserialized from it.
       if constexpr (user_defined_type<typename [: std::meta::type_of(mem) :]>) {
@@ -1086,9 +1298,10 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
       return key_selector_reflection_detail::deserialize_member<mem>(val, out.[:mem:]);
     }
   } else {
-  static_assert(key_selector_reflection_detail::accepted_keys_are_distinct<T>(),
-                "two members of this structure accept the same JSON key (check rename, alias, "
-                "rename_all and flatten)");
+  constexpr key_selector_reflection_detail::duplicate_accepted_key duplicate_key =
+      key_selector_reflection_detail::duplicate_accepted_key_of<T>();
+  static_assert(!duplicate_key.found,
+                key_selector_reflection_detail::duplicate_accepted_key_message(duplicate_key));
   SIMDJSON_IMPLEMENTATION::ondemand::object obj;
   if constexpr (std::is_same_v<std::remove_cvref_t<ValT>, SIMDJSON_IMPLEMENTATION::ondemand::object>) {
     obj = val;
