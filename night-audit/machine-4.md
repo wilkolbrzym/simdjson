@@ -901,3 +901,26 @@ Wave 6 returned reports from F2, F3, F7 at publication; F1, F4, F5, F6 will be a
 
 ## Status
 Wave 6 returned reports from F2, F3, F4, F7 at publication; F1, F5, F6 will be appended as late additions when they arrive.
+
+## Additional wave-6 findings (agent F6, test suite)
+
+### M4-W6-12: Copy-path guard in `strip_comments_tests` cannot detect a one-byte overrun (P2, test gap/dead check)
+- **Location:** `tests/strip_comments_tests.cpp:165-168` (comment at 154-156).
+- **Evidence:** comment states "The copy goes between buffers of exactly the input size, so that a sanitizer sees any read or write past them." In `check()`: `std::unique_ptr<uint8_t[]> src(new uint8_t[input.size() + 1]); std::unique_ptr<uint8_t[]> dst(new uint8_t[input.size() + 1]); std::memcpy(src.get(), input.data(), input.size()); std::memset(dst.get(), 'z', input.size());` Both allocations are one byte larger than input, `dst[input.size()]` is left uninitialized, and result comparison/memcmp only cover `input.size()` bytes. A one-byte OOB read in source or write in destination stays inside the allocation (ASan will not fire) and is never checked; the independent implementation also accepts such a write without noticing.
+- **Suggested fix:** allocate exactly `input.size()` bytes (zero-size special case if needed) and/or fill and assert an explicit sentinel byte after input (`dst[input.size()] == 'z'`).
+- **Confidence:** high.
+
+### M4-W6-13: Two allocation-failure tests silently pass when injection does not fire (P3, silent skip/unchecked test)
+- **Location:** `tests/allocation_failure_tests.cpp:340-343` and `:362-365`.
+- **Evidence:** `ondemand_iterate_std_string_failure()` and `ondemand_iterate_many_std_string_failure()` do `if (injected == before) { std::cout << "  injection did not fire, skipping" << std::endl; TEST_SUCCEED(); }`, returning true without incrementing `missed` or `fired`. The file has a dedicated skip/error protocol in `main()` (lines 396-406) based on `missed`/`fired` (returns EXIT_FAILURE when some injections fire and some do not, 77 when none fire), but these two functions bypass it. If throwing `operator new` interposition is not observed (shared library/different allocator path), these tests report success with zero checks executed; if other tests' injections fired, `main()` still returns success.
+- **Suggested fix:** route both skip branches through `missed++` (and `fired++` on the real path), like `allocate_with_failure()`/`dom_number_copy_failure()`, keeping `result == EXIT_SUCCESS` so `main()` reports skip/failure correctly.
+- **Confidence:** high.
+
+### M4-W6-14: `tests/staticchecks.cpp` is not registered in any build file (P3, unregistered test)
+- **Location:** `tests/staticchecks.cpp:1-28`.
+- **Evidence:** on origin/master `git grep -n staticchecks` returns nothing; not referenced by `tests/CMakeLists.txt`, `tests/dom/CMakeLists.txt`, or any CMake file. It includes `simdjson.cpp` and implements an error-table ordering check, but no target/CTest entry/script compiles it. Distinct from `tests/dom/singleheadertest.cpp`, which explicitly states it is not part of regular tests. (Previously reported unregistered `ondemand_object_index_tests.cpp` is now registered on origin/master.)
+- **Suggested fix:** register it as a compile/run test (needs standalone build because it includes `simdjson.cpp`) or delete if obsolete.
+- **Confidence:** high.
+
+### F6 clean areas
+- `tests/unicode_tests.cpp` (earlier nondeterminism fixed: seed=1234, rng seeded, XOR bitflip lines 156-178); `allocation_failure_tests.cpp` `structural_bytes()`/`ondemand_string_bytes()` match library formulas, `main()` skip protocol otherwise consistent; `buffer_allocator_tests.cpp` allocation/deallocation counts and failure injection match; `minify_tests.cpp` integer boundary loops no overflow, escaping checks exact-size, GCC -Wrestrict workarounds present; `prettify_tests.cpp`; `test_macros.h`, `test_main.h`, `document_stream_fuzz_test_common.h` deterministic seed; CMake registration scan: all test .cpp except `staticchecks.cpp` and intentionally excluded `singleheadertest.cpp` are referenced; `tests/dom`/`ondemand`/`builder`/`compile_time`/`compilation_failure_tests` CMake wiring reviewed. Remaining: `fractured_json_tests.cpp`, `padded_string_tests.cpp`, `padded_string_builder_padding_tests.cpp`, `reflection_autodetect_tests.cpp`, `memory_map_tests.cpp`, `tests/builder/*.cpp`, `tests/compile_time/*.cpp`, remaining DOM/OnDemand pointer/path/deserialize/compile_time tests, `tests/installation_tests`, detailed compilation-failure sources.
