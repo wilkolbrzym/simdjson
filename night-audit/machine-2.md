@@ -265,3 +265,154 @@ No benchmark was completed in wave 2. Source-level candidates recorded for wave 
   combination beyond `M2-W1-01`.
 - Cross-backend `load_partial` over-read contract (see above); target feature summary: ARM64
   baseline NEON, LSX/LASX per target, RVV fixed VLEN, plus the icelake mask gap in `M2-W2-01`.
+
+---
+
+# Machine 2 - Night audit report - wave 3
+
+Machine 2: Stage 1 and SIMD kernels. Wave 3 window: 15:17-16:05 UTC, 2026-12-31.
+Baseline: upstream `origin/master` at `7ed5fb4`. Static audit, preprocessor simulation, object
+disassembly and standalone ASan/UBSan probes; no repository files were modified and no full CMake
+builds were run. Several agents hit their cutoffs before executing their harnesses; those tests
+continue in wave 4 and are listed as not cleared.
+
+Agents were split into: (A) performance measurements, (B) ASan boundary/contract tests,
+(C) x86 codegen and feature-mask audit, (D) dispatch/non-x86 codegen completion,
+(E) wave-2 finding verification, (F) RVV-VLS completion, (G) randomized differential fuzzing,
+(H) LSX/LASX completion. Agent H stalled and was stopped; its slice continued in wave 4.
+
+## Findings
+
+### M2-W3-01: LoongArch HWCAP_LOONGARCH_LSX/LASX constants have no local fallback (P3, portability)
+
+Machine 2 wave 3, agent D.
+
+- **Location:** `src/internal/isadetection.h:57-60,303,306`.
+- **Root cause:** the LoongArch Linux branch includes `<sys/auxv.h>` and uses
+  `HWCAP_LOONGARCH_LSX` and `HWCAP_LOONGARCH_LASX` directly. The ARM64 branch in the same file
+  (`isadetection.h:85-98`) defines local fallbacks for `AT_HWCAP2`, `HWCAP_SVE` and `HWCAP2_SVE2`
+  because older/musl headers may not provide them; AGENTS.md explicitly requires local fallbacks
+  for CPU feature constants read from `<sys/auxv.h>`. Toolchains whose `<sys/auxv.h>` does not
+  transitively include the LoongArch HWCAP bits fail to compile.
+- **Values:** local kernel UAPI header
+  `/usr/src/linux-headers-6.8.0-147/arch/loongarch/include/uapi/asm/hwcap.h` defines
+  `HWCAP_LOONGARCH_LSX (1 << 4)` and `HWCAP_LOONGARCH_LASX (1 << 5)`. (The wave-2 note suggesting
+  bits 11/12 was wrong; bits 11/12 are LBT_ARM/LBT_MIPS.)
+- **Suggested fix:** add `#ifndef HWCAP_LOONGARCH_LSX` / `#ifndef HWCAP_LOONGARCH_LASX`
+  fallbacks with `(1 << 4)` / `(1 << 5)` in the LoongArch block.
+- **Confidence:** high on source; no LoongArch sysroot available to reproduce a compile failure.
+
+### M2-W3-02: PPC64 macro mismatch between portability and isadetection (P3, latent portability)
+
+Machine 2 wave 3, agent D.
+
+- **Location:** `include/simdjson/portability.h:108` vs `src/internal/isadetection.h:77`.
+- **Root cause:** `portability.h` recognizes `__PPC64__ || _M_PPC64`; `isadetection.h` tests only
+  `__PPC64__`. A compiler defining only `_M_PPC64` would enable the PPC64 kernel and select it as
+  the builtin (and disable fallback) at compile time while runtime `detect_supported_architectures()`
+  falls through to the generic `DEFAULT` branch, leaving `supported_by_runtime_system()` false and
+  inconsistent with the single-implementation fast path. Clang 18 ppc64/ppc64le targets define
+  `__PPC64__`, so ordinary GCC/Clang are unaffected; this is a latent consistency defect.
+- **Suggested fix:** include `defined(_M_PPC64)` in `src/internal/isadetection.h:77` (or drop it
+  everywhere).
+- **Confidence:** high on source mismatch; no compiler producing only `_M_PPC64` available.
+
+### M2-W3-03: PPC64 kernel uses VSX/POWER8 intrinsics while advertising only ALTIVEC (P3, feature contract)
+
+Machine 2 wave 3, agents D and 7.
+
+- **Location:** `include/simdjson/ppc64/simd.h:108-120,133-135,143-145,199-203`
+  (`vec_vsx_ld`, `vec_vsx_st`, `vec_vbpermq`), `include/simdjson/ppc64/implementation.h:17-18`,
+  `src/internal/isadetection.h:77`.
+- **Root cause:** `ppc64::implementation` requires only `instruction_set::ALTIVEC` and runtime
+  detection sets only `ALTIVEC`, while the kernel emits VSX/POWER8 intrinsics. Compile-time gating
+  (`portability.h:110` requires `__ALTIVEC__ && __POWER8_VECTOR__`) currently prevents compiling
+  the kernel for a non-POWER8 target, so safety relies on the compile-time contract; the runtime
+  `required_instruction_sets()`/`supported_by_runtime_system()` metadata under-reports the actual
+  requirement.
+- **Suggested fix:** add a VSX/POWER8 requirement bit (or document and enforce the compile-time
+  POWER8 contract as the requirement).
+- **Confidence:** high on source; no POWER hardware available.
+
+### M2-W3-04: `minify` reports different `dst_len` on `UNCLOSED_STRING` between SIMD and fallback (P3, output contract divergence)
+
+Machine 2 wave 3, agent B; reproduced by the coordinator.
+
+- **Location:** `src/generic/stage1/json_minifier.h:47-52` vs `src/fallback.cpp:525-580`.
+- **Root cause:** on scanner error, SIMD `json_minifier::finish` sets `dst_len = 0` and returns
+  the error, while fallback sets `dst_len = pos` (bytes written so far) before returning
+  `UNCLOSED_STRING`. `include/simdjson/minify.h` documents `dst_len` as an output but does not
+  define its value on error.
+- **Repro:** standalone probe linked against the prebuilt object, input `{"a":"unterminated`
+  (length 18): haswell and westmere return `UNCLOSED_STRING` with `dst_len = 0`; fallback returns
+  `UNCLOSED_STRING` with `dst_len = 18` and the copied prefix in `dst`.
+- **Suggested fix:** define `dst_len` on error in `minify.h` and make both paths agree (either
+  always zero on error or always report bytes written).
+- **Confidence:** high; reproduced.
+
+### M2-W3-05: `minify` buffer-size contract comments disagree; writes stay within `len` (P4, docs/contract)
+
+Machine 2 wave 3, agent B; verified by the coordinator.
+
+- **Location:** `include/simdjson/minify.h:21-23` says `dst` must be allocated up to `len` bytes;
+  `include/simdjson/implementation.h:116-119` says `len + SIMDJSON_PADDING`.
+- **Evidence:** ASan/UBSan probe allocated exact `len`-byte `malloc` buffers for both `buf` and
+  `dst` and ran `minify` for lengths 60..135 on haswell, westmere and fallback: no ASan report and
+  output length equal to input length for valid docs. The internal comment over-specifies the
+  requirement; public API behavior matches `len`.
+- **Suggested fix:** align the two comments (keep `len` for the public contract if no path writes
+  padding).
+
+### M2-W3-06: Icelake implementation mask over-requires AVX512CD and BMI2 (P4, contract/perf note)
+
+Machine 2 wave 3, agent C.
+
+- **Location:** `include/simdjson/icelake/implementation.h:19-23`,
+  `include/simdjson/icelake/begin.h:7`.
+- **Evidence:** disassembly of the GCC 13.3 `-O3` object shows zero BMI2 instructions
+  (`shlx/shrx/sarx/bzhi/mulx/pext/pdep/rorx`) and zero AVX512CD-only instructions
+  (`vplzcntd/vpconflictd`) in `simdjson::icelake::*`, while the mask requires both. The GCC/Clang
+  target region enables `avx512cd` but not `bmi2`. All known AVX512VBMI2 CPUs have these features,
+  so this is a latent contract/optimization note rather than a practical bug.
+- **Suggested fix:** if emission checks hold for Clang too, remove `AVX512CD` and `BMI2` from the
+  mask and `avx512cd` from the target region, or enable `bmi2` where beneficial and keep the mask.
+
+## Verification results
+
+- **Icelake POPCNT/LZCNT mask gap confirmed by object code** (agent E): the prebuilt `-O1` object
+  contains 16 `lzcnt` and 12 `popcnt` instructions inside `simdjson::icelake::*` functions
+  (e.g. `icelake::implementation::minify` at 0x4f34, `icelake::stage1::json_comment_stripper::blank_commas`
+  at 0x48b3), while the implementation mask lacks both features (reported as `M2-W2-01`).
+- **`SIMDJSON_CAN_ALWAYS_RUN_ICELAKE` does not test `__POPCNT__`**: tested with GCC 13.3 and
+  AVX512 flags plus `-mno-popcnt`. The macro is 1, the library compiles, and popcount lowers to
+  a call to `__popcountdi2` rather than emitting an illegal instruction. Not reported as a bug;
+  only a performance/contract observation.
+- **`M2-W1-01` fix verified by preprocessor simulation:** patching a temporary header copy to
+  `(SIMDJSON_IMPLEMENTATION_LASX && SIMDJSON_IS_LASX)` and moving the RVV definition after its
+  default gives: default `-mlasx` -> `IMPLEMENTATION_LASX=1`, `CAN_ALWAYS_RUN_LASX=1`,
+  `BUILTIN=lasx` (policy preserved); explicit `LASX=0` -> `CAN_ALWAYS_RUN_LASX=0`, `LSX=1`,
+  `BUILTIN=lsx`; default RVV -> `rvv_vls`; explicit RVV=0 -> `CAN_ALWAYS_RUN_RVV_VLS=0`,
+  `FALLBACK=1`, `BUILTIN=fallback`. No broken combinations remain. This corrects the earlier
+  wave-3 agent D caveat that the fix would make default `-mlasx` select LSX; the preprocessor
+  result above is the verified behavior.
+- **RVV candidates resolved** (agent F): signed `simd8<int8_t>::lookup_16` has zero callers and
+  unsigned callers mask indexes to 0..15; `compress` integer-to-mask construction is exact for
+  masks of 16/32/64 bits and VLEN 128/256/512 under tail-agnostic policies; `prev<N>`,
+  `load_partial`, `get_remainder_padded`, `is_incomplete`, classifiers and wrappers checked clean.
+  The `rvv-1024-clang-18.yml` workflow does not pass `-mrvv-vector-bits=zvl`, so the `[128,512]`
+  gate selects fallback for that job; this appears to be an intentional fallback/portability test
+  and is not reported as a bug.
+- **`minify` exact-size buffers**: ASan/UBSan clean on haswell, westmere and fallback for lengths
+  60..135 with `malloc(len)` input and output buffers.
+
+## Open items continuing in wave 4
+
+- Execute the stage-1 performance matrix using the harness and corpora prepared by agent A
+  (`/tmp/audit-m2/wave3/agentA/bench.cpp`); no final measurements were collected in wave 3.
+- Execute ASan boundary tests for `validate_utf8` and `strip_comments`; execute streaming and
+  multi-document differential matrix; execute fallback JSON-sequence RS compaction probes,
+  randomized differential fuzzing and the dispatch override matrix.
+- Finish LSX/LASX remaining audit (`src/lsx.cpp`, `src/lasx.cpp`, remaining headers); the wave-3
+  agents stalled and were stopped twice.
+- Runtime differential for icelake UTF-8 checker is not possible on this host; static proof is
+  recorded in wave 2 and available-backend differential was run in the coordinator probe.
