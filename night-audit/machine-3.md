@@ -145,6 +145,74 @@ fast_float 9.0.2 audit (agent fastfloat): no new actionable finding. Previously 
 - numbers: `include/simdjson/generic/numberparsing.h`, `include/simdjson/internal/{numberparsing,numberparsing_tables,four_digits,write_uint,direct_parse}.h`, `src/from_chars.cpp`, `src/internal/numberparsing_tables.cpp`. Not fully reviewed in wave 1: `src/to_chars.cpp`, `four_digits` table values, full `numberparsing_tables.cpp` (wave 2).
 - strings/UTF-8: `include/simdjson/internal/{json_escape,jsoncharutils_tables}.h`, `src/internal/jsoncharutils_tables.cpp`, `include/simdjson/generic/jsoncharutils.h`, `src/generic/stage1/{json_string_scanner,json_escape_scanner}.h`, `src/generic/stage2/stringparsing.h`. Tables verified programmatically (quotable/control/structural/digit_to_val32), surrogate handling, scanner invariants, escape finders.
 
-## Wave 2
+## Wave 2 (14:22-15:15 UTC)
 
-In progress (14:20-15:00 UTC): DOM/On-Demand validation parity, strings deep repro, On-Demand core verification, frontend performance measurement, On-Demand containers edge audit, DOM API verification, numbers deep verification and to_chars/tables audit. Results will be appended to this report.
+7 agents: DOM/On-Demand validation parity, strings deep audit, On-Demand core verification, frontend performance audit, On-Demand containers edge audit, DOM API verification, numbers deep verification. Several agents hit the 14:45 investigation cutoff before their runtime harnesses were compiled; wave 3 is completing runtime verification. All line numbers refer to upstream master 7ed5fb4.
+
+### Summary table
+
+| ID | Severity | Area | Title | Status |
+|---|---|---|---|---|
+| M3-W2-VALEDGE-1 | P2 (candidate) | On-Demand ranges | Error or default-constructed array_range/object_range segfaults in range-for (null _json_iter) | static; wave-3 runtime verify |
+| M3-W2-ODCORE2-1 | P2 (candidate) | On-Demand core | value::for_each_at_path_with_wildcard dereferences null parser after abandon (extends M3-W1-ODCORE-1) | static; wave-3 runtime verify |
+| M3-W2-VALEDGE-2 | P3 | On-Demand containers | object::count_fields() lacks locked guard | static |
+| M3-W2-VALEDGE-3 | P3 | On-Demand containers | object::for_each(Selector) ignores locked state | static |
+| M3-W2-VALEDGE-4 | P3 | On-Demand ranges | range copy loses lock; result overload locks ephemeral copy | static; M4-W1-14 overlap |
+| M3-W2-STR2-1 | P3 | strings | parse_string_tail comment/invariant bound wrong (confirms M3-W1-STR-1) | static proof |
+| M3-W2-PARITY | none | DOM vs On-Demand | no confirmed divergence; harness not compiled in wave 2 | inconclusive |
+| M3-W2-PERF | none | frontends | 0 measured wins; hypotheses H1-H10; wave 3 measuring | hypothesis |
+
+### Findings
+
+#### M3-W2-VALEDGE-1 (P2 candidate): error or default-constructed ranges segfault in range-for
+- Location: `include/simdjson/generic/ondemand/ranges-inl.h:45-50,87-92`; `array_iterator-inl.h:87-89`; `object_iterator-inl.h:100-102`; `value_iterator-inl.h:1024-1026` (`is_open()` dereferences `_json_iter`); docs at `ranges.h:70-72,133-134`.
+- Root cause: when `array::begin()`/`object::begin()` fails (already-advanced array under DEV checks, or locked), the range constructor stores `error_` and returns with default-constructed `begin_`/`end_` iterators whose `value_iterator::_json_iter` is null. Range-for compares `begin != end`; `operator!=` reaches `is_open()` and dereferences null. Same for a default-constructed public `ondemand::array_range`/`object_range` iterated in range-for. This violates the documented contract that an errored range is empty and reports `error()`.
+- Evidence: static data flow; wave-3 verification compiles and runs the repro.
+- Suggested fix: guard `array_iterator::operator!=` and `object_iterator::operator!=` with `iter.is_valid() && iter.is_open()`, matching `simdjson_result<array_iterator>::operator!=` (`array_iterator-inl.h:130-135`), or null-check in `value_iterator::is_open()`.
+
+#### M3-W2-ODCORE2-1 (P2 candidate): wildcard path iteration dereferences null parser after abandon
+- Location: `include/simdjson/generic/ondemand/value-inl.h:490` (`iter.json_iter().parser->max_depth()`), reached from `value::for_each_at_path_with_wildcard()` (`:467-482`); related unguarded sites `value-inl.h:332-347` (`value::visit` -> `visit_container` `json_iterator-inl.h:666`) and `json_iterator-inl.h:1064/1083/1084/1088/1089`, `value_iterator-inl.h:66,499` under DEV checks.
+- Root cause: `json_iterator::abandon()` sets `parser = nullptr` (`json_iterator-inl.h:891-894`). Document entry points guard via `iter.rewind()` (`is_alive()` check); `value::for_each_at_path_segments()` dereferences `parser` unconditionally and has no `is_at_start()` or `is_alive()` check. A `value` obtained before a fatal error that abandons the document shares the same `json_iterator`; calling `for_each_at_path_with_wildcard("$.x", cb)` after abandonment can null-deref. The `value::visit` variant also lacks the guard but additionally requires `is_at_start()` to stay true across abandonment.
+- Evidence: static trace; wave-3 verification attempts a public-API abandonment sequence under ASan (`document::consume()` is protected, so public triggers are tried).
+- Suggested fix: at the start of `value::for_each_at_path_segments()` and `value::visit()`, check `if (!iter.json_iter().is_alive()) return iter.json_iter().dead_error();`; consider guarding `json_iterator::visit_container`.
+
+#### M3-W2-VALEDGE-2 (P3): object::count_fields() lacks locked guard
+- Location: `include/simdjson/generic/ondemand/object-inl.h:420-430`, compare `array::count_elements()` (`array-inl.h:114-117`) and `object::is_empty/reset` (`object-inl.h:432-447`).
+- Root cause: `count_fields()` checks neither `locked` nor returns `OUT_OF_ORDER_ITERATION`; inside an active iteration it runs a range-for with an errored begin (count 1) and then unconditionally calls `iter.reset_object()` (`:428`), repositioning the shared iterator while an outer iterator is live.
+- Suggested fix: add `#if SIMDJSON_DEVELOPMENT_CHECKS if (locked) return OUT_OF_ORDER_ITERATION; #endif` before the range-for.
+
+#### M3-W2-VALEDGE-3 (P3): object::for_each(Selector) ignores locked state
+- Location: `include/simdjson/generic/ondemand/object-inl.h:86-99` (guard at `:94-98` checks only `is_at_iterator_start()`), compare `object::begin/find_field/operator[]/reset`.
+- Root cause: `for_each` copies the value_iterator and walks the shared json_iterator without checking `locked`; `object::begin()` does not advance the object's own iterator, so a live `object_iterator` holding the lock can coexist with `for_each` starting at iterator start, corrupting the active iteration. In Release the single-pass reentry corruption exists because lock checks are absent.
+- Suggested fix: add a DEV-checks `locked` guard next to the existing `is_at_iterator_start()` check at `:94-98`.
+
+#### M3-W2-VALEDGE-4 (P3): range copy lock loss; result overload locks ephemeral copy
+- Location: `include/simdjson/generic/ondemand/ranges-inl.h:45-50,87-92,115-121`; iterator copy ctors `array_iterator-inl.h:55-60`, `object_iterator-inl.h:61-66`.
+- Root cause: range copy constructs unlocked iterator copies (copy ctors set `parent = nullptr`) while the original remains locked; destroying the original unlocks the source while a copy still iterates. Result overloads lock `result.first`, a by-value copy destroyed on return (same root as M3-W1-ODCONT-1); the lock never protects the caller's container.
+- Also: `ranges-inl.h:48-49,90-91` call `value_unsafe()` on checked results; this is cross-referenced with Machine 4's M4-W1-14 (issue #3).
+- Suggested fix: make ranges move-only or define lock transfer; have result overloads avoid locking a temporary; replace `value_unsafe()` with checked `get()`.
+
+#### M3-W2-STR2-1 (P3, doc only): parse_string_tail comment misstates remaining bound
+- Location: `src/generic/stage2/stringparsing.h:248-259` (comment) vs guard `:292`.
+- Root cause: guard permits exit with `remaining <= SIMDJSON_PADDING + 11` (75 bytes), while comments say `< SIMDJSON_PADDING` and "under 2*SIMDJSON_PADDING"; worst-case scratch span is up to ~139 bytes but scratch is 192 bytes (`3 * SIMDJSON_PADDING`), so no overflow. Confirms M3-W1-STR-1 as documentation-only.
+- Suggested fix: update comments and add a `static_assert` covering worst-case scratch use.
+
+### Wave-1 item verification in wave 2
+
+- M3-W1-NUM-1: CONFIRMED with runtime output (`parse_int64_token("0123")` returns SUCCESS out=0 consumed=1 rest="123"; token helpers return early; all public API paths DOM, On-Demand, simdjson::from return NUMBER_ERROR because of `finish_ws_only`/fallback). Still latent only.
+- M3-W1-NUM-2: CONFIRMED implementation-defined conversion; 12 runtime cases across DOM, On-Demand, direct double-array all give correct consistent values (`1e999...` NUMBER_ERROR, `1e-999...` 0, `0e...` 0, `1e000...001` 10, etc.); leading-zero long exponents force fallback (perf nit only).
+- M3-W1-NUM-P1/P2: code paths confirmed by reading; no benchmark run in wave 2.
+- M3-W1-ODCORE-1: PARTIAL; missing `is_alive()` guard confirmed; wildcard path extension is M3-W2-ODCORE2-1; runtime repro pending.
+- M3-W1-ODCORE-2: confirmed by source; condition omits `!string_buf`; moved-from parser variant is Machine 4's M4-W1-22. Runtime pending.
+- M3-W1-ODCORE-3: confirmed by source (serialization consumes; trailing content not rejected); runtime pending.
+- M3-W1-ODCONT-1/2: confirmed by source; runtime pending.
+- M3-W1-STR-1: extended/confirmed by M3-W2-STR2-1 (doc only).
+- M3-W1-STR-2: resolved as unreachable through public API; stage-1 `json_string_scanner::finish()` rejects a backslash at `buf_end - 1` inside a string as UNCLOSED_STRING; optional hardening only.
+- M3-W1-ODCONT-1/2, DOM API items: DOM API runtime verification was still pending at report update; see wave 3.
+- `src/to_chars.cpp`: static bounds review found no memory-safety or wrong-value defect (all fixed-size stores within 40-byte buffer; table indices in range); table values (`four_digits`, `numberparsing_tables`) not machine-verified yet; differential round-trip tests deferred to wave 3.
+- DOM vs On-Demand parity: source-level contract review only (parse/parse_unpadded vs iterate/validate/visit; one-pass parser::visit 32-byte path); harness drafted but not compiled in wave 2; no divergence claimed.
+- Performance wave 2: 0 measured wins; hypotheses H1-H10 with file:line and hot-path evidence (see wave 1 perf entries plus H5 field_key_and_colon fusion unused by concepts for_each, H6 root-string double scan / has_backslash scratch, H7 On-Demand root-number 1082-byte tmpbuf memset, H8 scalar exponent/integer digit loops, H10 fast_float clang format-bit tests). Wave 3 is measuring H1/H2/H3.
+
+## Wave 3
+
+In progress (15:07-15:47 UTC): ASan/UBSan differential fuzzing (DOM vs On-Demand; numbers vs reference; string escapes/UTF-8), runtime verification of wave-1/wave-2 findings (ranges crunch, wildcard abandonment, DOM equality/distance hang, fill leak), scratch-copy validation of proposed minimal fixes, and interleaved Release measurements of top frontend optimizations. Results will be appended to this report.
