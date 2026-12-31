@@ -18,13 +18,13 @@ Severity: P1 = critical memory-safety or spec violation, P2 = high/real bug, P3 
 |---|---|---|---|---|
 | M3-W1-ODCORE-1 | P2 (candidate) | On-Demand core | Null parser deref in value::visit / for_each_at_path_segments after abandon | static, wave-2 verification |
 | M3-W1-DOMSTAGE2-1 | P3 | DOM stage2 / dump | dump_raw_tape returns false for valid documents | runtime-confirmed |
-| M3-W1-DOMAPI-1 | P3 | DOM / pointer | is_pointer_well_formed validates only first ~ escape | reproduced |
+| M3-W1-DOMAPI-1 | P3 | DOM / pointer | is_pointer_well_formed validates only first ~ escape | reproduced; same defect as M4-W1-05 |
 | M3-W1-DOMAPI-2 | P3 | DOM / noexcept | noexcept DOM functions allocate and can terminate on OOM | static |
 | M3-W1-DOMAPI-3 | P3 | DOM / ostream | escape_json_string leaks stream fill('0') | static |
 | M3-W1-DOMAPI-4 | P3 | DOM / comparison | element and forward-iterator equality ignore document pointer | static |
 | M3-W1-ODCONT-1 | P3 | On-Demand containers | ranges from result overloads leave dangling parent pointer | static + repro |
 | M3-W1-ODCONT-2 | P3 | On-Demand containers | array::raw_json lacks locked guard present on object::raw_json | static |
-| M3-W1-ODCORE-2 | P3 | On-Demand core | iterate_raw fresh parser + empty input leaves null string_buf | static |
+| M3-W1-ODCORE-2 | P3 | On-Demand core | iterate_raw fresh parser + empty input leaves null string_buf | static; related to M4-W1-22 |
 | M3-W1-ODCORE-3 | P3 | On-Demand core | to_json_string / operator<< silently consume element | static |
 | M3-W1-NUM-1 | P3 | numbers / direct_parse | dead leading-zero check in int64/uint64 token parsers | static, latent |
 | M3-W1-NUM-2 | P3 | numbers | 19-digit exponent path relies on implementation-defined unsigned-to-int64 conversion | static |
@@ -61,7 +61,8 @@ fast_float 9.0.2 audit (agent fastfloat): no new actionable finding. Previously 
 - Location: `include/simdjson/dom/element-inl.h:505-520` (call site `:531`).
 - Root cause: the helper finds only the first `~` with `json_pointer.find('~')`, validates one escape, and returns true without scanning further. `element::at_pointer` on a scalar uses it to choose between `NO_SUCH_FIELD` and `INVALID_JSON_POINTER`. Object/array at_pointer scan segments themselves, so only primitive starting nodes show the wrong code.
 - Evidence: `/tmp/audit-m3/wave1/dom-api-repro.cpp` against master: `42` with `"/~0~"` returns 20 (`NO_SUCH_FIELD`) while `"/foo~"` and `"/~2"` return 22 (`INVALID_JSON_POINTER`); object `{"a":1}` with `"/a~"` correctly returns 22.
-- Suggested fix: scan all escapes in one loop (reject trailing `~` and any `~` not followed by `0`/`1`), matching object/array pointer validation. Note: pointer semantics are also in Machine 4's area.
+- Suggested fix: scan all escapes in one loop (reject trailing `~` and any `~` not followed by `0`/`1`), matching object/array pointer validation.
+- Cross-reference: Machine 4 independently reported the same defect as M4-W1-05 in issue #3; this copy adds the runtime output above. Pointer semantics are otherwise owned by Machine 4.
 
 #### M3-W1-DOMAPI-2 (P3): `noexcept` DOM functions allocate and can terminate on allocation failure
 - Locations: `include/simdjson/dom/object-inl.h:105-149` (`object::at_pointer` noexcept, constructs `std::string unescaped(key)` at line 123); `include/simdjson/dom/element-inl.h:543-573` (`at_path`/`at` noexcept, string and vector allocation); `include/simdjson/dom/element-inl.h:234-281` (`at_path_with_wildcard` noexcept, vectors); `include/simdjson/internal/jsonformatutils.h:17` (`escape_json_string::operator std::string() const noexcept` builds a `std::stringstream`).
@@ -93,7 +94,8 @@ fast_float 9.0.2 audit (agent fastfloat): no new actionable finding. Previously 
 #### M3-W1-ODCORE-2 (P3): `parser::iterate_raw()` fresh parser with empty input does not allocate string_buf
 - Location: `include/simdjson/generic/ondemand/parser-inl.h:226-243` (condition at `:233` is `if (capacity() < json.length())`).
 - Root cause: unlike `iterate()` (`:92`) and `iterate_allow_incomplete_json()` (`:143`), the condition omits `|| !string_buf`. On a fresh parser with empty input, no allocation occurs and the returned iterator has a null `_string_buf_loc`. No string is present in empty input so immediate impact is low; later unescape/string paths on the iterator would operate on null. `iterate_raw` is documented `@private`.
-- Suggested fix: use `if (capacity() < json.length() || !string_buf)`, matching `iterate()`.
+- Suggested fix: use `if (capacity() < json.length() || !string_buf || !implementation)`, matching `iterate()`; also reset `_capacity` on move or guard `implementation`.
+- Cross-reference: Machine 4 reported a stronger moved-from-parser variant of the same `iterate_raw()` condition as M4-W1-22 in issue #3 (null `implementation` dereference). This entry is the fresh-parser empty-input variant observed in the On-Demand core slice.
 
 #### M3-W1-ODCORE-3 (P3): `to_json_string()` and `operator<<` silently consume the element
 - Location: `include/simdjson/generic/ondemand/serialization-inl.h:36-41,69-115,140-154`; `document::raw_json()` at `document-inl.h:472-508` calls `consume()`; `value::raw_json()` at `value-inl.h:378-396` consumes containers.
