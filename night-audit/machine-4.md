@@ -945,3 +945,70 @@ Wave 6 returned reports from F2, F3, F4, F7 at publication; F1, F5, F6 will be a
 
 ### F5 clean areas
 - `internal/direct_parse.h` logic (int64/uint64/bool/null tokens, whitespace/trailing junk, string scanning/unescaping, surrogate pairs, UTF-8 validation, `\u0000`, `find_string_stop` SSE2/NEON/SWAR/scalar, `copy_short`, string-array/double-array parsers, reservation/trimming, `parse_double_padded` exponent/overflow fallback and closing-bracket padding contract; 20-digit uint64 overflow check and no-OOB around trailing `]`); `internal/partial_load.h` (all n=0..15 `load_small_words`, `shift_tail_mask` offsets); `internal/four_digits.h`, `internal/write_uint.h` (table sizes 40004/201, magic division, digit copies, scratch slack); `internal/json_escape.h` (scalar and SIMD finder bounds, tail reconstruction <16, NEON nibble mask scaling, block escaping loop, 6-byte copy scratch vs 6*len reservations); `internal/tape_ref.h`/`-inl.h`/`tape_type.h` (`before_element`, run parity, container link validation, reverse iterators, `next_tape_value` memcpy, string-buffer offsets); `internal/dom_parser_implementation.h` (`try_stage1_lone_atom`, allocate ordering, moves); atomic_ptr.h, instruction_set.h, jsoncharutils_tables.h, simdprune_tables.h; `src/internal/error_tables.cpp` ordering matches enum through `UNCLOSED_COMMENT`; `src/internal/isadetection.h` (x86 CPUID/OSXSAVE/AVX-512 gating, AArch64 SVE/SVE2, Windows, LoongArch, RISC-V fallbacks); `json_structure_analyzer.h`/`fractured_formatter.h` adjacent helpers. Remaining: `jsonformatutils.h`/`tape_ref.h` transitive `<string_view>` include check by compile; SIMD paths reasoned statically; adversarial `before_element` fuzz not done.
+
+---
+
+# Machine 4 - Night audit report - wave 7 (final wave, closed by user instruction)
+
+Wave 7 window: 17:19-17:55 UTC, 2026-12-31. Baseline refresh: latest upstream `origin/master` `e148475` (5.6.1 + unnamed-namespace removal), previous baseline `7ed5fb4`. Static audit plus /tmp compile/runtime probes; no repo changes.
+
+Agents (7 disjoint slices, closed early on user instruction):
+
+1. Finish minimal-fix validation in /tmp
+2. Refresh all Machine 4 findings against e148475
+3. Streaming runtime harnesses
+4. Remaining doc behavioral claims and candidates
+5. Header sweep triage, exceptions-off TU probe, ODR, clang matrix, spine
+6. Benchmark remainder bodies
+7. C++11/14 builder probes and reflection/compile_time verification
+
+## Findings
+
+### M4-W7-01: `doc/dom.md` error-chaining snippets are ill-formed C++ (`auto error` used in its own initializer) (P2, docs/compile bug)
+- **Location on e148475:** `doc/dom.md:734` and `:743`.
+- **Evidence:** both snippets do:
+  ```cpp
+  auto error = parser.parse(j, std::strlen(j))
+        .at(0)
+        .get(d, error);
+  ```
+  `error` is referenced in its own `auto` initializer; compiler reports `use of 'error' before deduction of 'auto'` (same at line 743 with `answer, error`). Not valid C++17. Earlier snippet in the same file also has `doc/dom.md:707` calling `innerobj["b"].get(vc)` before `int64_t vc;` is declared at line 716, and prints `vb` at line 713 although `vb` is never assigned (get calls target `va`/`vc`) - overlapping/extending the earlier doc/dom.md item M4-W2-17 with exact lines.
+- **Suggested fix:** declare `simdjson::error_code error;` first and assign separately (`error = parser.parse(...)...get(d, error);` or unified `.get(d, error)`), then check; in earlier snippet declare `int64_t vc;` with `double va, vb;` and fetch/print `vb` correctly.
+- **Confidence:** high.
+
+## Baseline refresh against latest upstream `e148475` (agent G2)
+
+- `e148475` = 5.6.1 bump (`CMakeLists.txt:15`, `Doxyfile:41`, `include/simdjson/simdjson_version.h:7,22` -> `"5.6.1"`, regenerated singleheader) plus unnamed-namespace removal in `generic/{atomparsing,jsoncharutils,numberparsing}.h`, `generic/ondemand/parser-inl.h`, and kernel headers (drops `static` from several `simdjson_inline` functions; converts `integer_string_finisher` table to inline accessor). All other 810 tracked files are byte-identical to `7ed5fb4`.
+- **All 99 findings remain present and open on e148475; none fixed or invalidated.**
+- Line-number corrections:
+  - **M4-W1-22:** `capacity()` lines `:556-558` -> `:554-556` (2 lines removed at old 245 and 259); other cited lines unchanged (`:226-243`, `:233`, `:238`, `:92`, `:29`).
+  - **M4-W2-15:** On-Demand `parser-inl.h` try_pad* call lines `:467, :505, :550` -> `:465, :503, :548`; `:204` unchanged.
+  - **M4-W4-09:** `simdjson_version.h:7` now `"5.6.1"` (was 5.6.0); doc still `5.3.0`; update wording accordingly.
+  - Non-finding note: `numberparsing.h ~1352` reference shifts to ~1350 after `integer_string_finisher` changes.
+- Automated validation: all 868 tracked paths inspected; 266 explicit `path:line` references resolve to existing files with in-range lines; 224 colon-only shorthand references checked in context; no missing cited repo paths or out-of-range locations.
+
+## Minimal-fix validation status (agent G1, continues F1)
+
+- **M4-W3-04** — **PASS (safe)**: with `#include "simdjson/padded_string.h"` added at `padded_string_view.h:6` in `/tmp/g1fix`, standalone `g++ -fsyntax-only -I /tmp/g1fix/include` on `#include "simdjson/padded_string_view.h"` passes C++11, C++14, C++17, C++20; TU including `simdjson.h` and constructing `std::string` -> `padded_string` -> `padded_string_view` compiles in all four standards (link failed only because no library object was linked).
+- **M4-W5-01** — patch applied in `/tmp/g1fix/include/simdjson/generic/builder/json_string_builder-inl.h`, not compiled before stop: added `builder::internal::unsigned_for_number<T>` trait (maps bool/floating-point to `uint64_t`, keeps `std::make_unsigned<T>` for non-bool integral) and replaced both `std::make_unsigned<number_type>` usages (originally lines 208/219, now ~219/230). Rationale: C++11/14 `SIMDJSON_IF_CONSTEXPR` is `if`, so all branches instantiate and `std::make_unsigned<bool/float/double>` is incomplete. Runtime branch selection unchanged. Needs compile probe with `sb.append(true/1.5/2.5f/int32_t(7))` in C++11/14/17 and output verification.
+- **M4-W2-10 / M4-W1-06** — not started before stop; empty-pointer rejection still present at `object-inl.h:307-310`, `array-inl.h:153-156`; `tests/ondemand/ondemand_json_pointer_tests.cpp:396-405` asserts current rejection; `jsonpathutil.h` still accepts empty dot segments.
+
+## Docs/behavioral verification (agent G4)
+
+- **G4-1 duplicate:** `doc/builder.md:215,423` `#include <simdjson>` is the already-reported M4-W1-13, not new.
+- **G4-3 refuted:** `doc/builder.md:262` `sb << c` (F2 candidate) requires C++26 static reflection (`operator<<` for `string_builder` at `json_builder.h:935-939` inside `#if SIMDJSON_STATIC_REFLECTION`); expected for a C++26 snippet, not a missing API. Optional doc clarity note only.
+- Verified no mismatch on e148475: `doc/iterate_many.md:441-470` `truncated_bytes()` claims vs `generic/ondemand/document_stream-inl.h:174-179` and `dom/document_stream-inl.h:348-354` (zero-length guard, CAPACITY case, sentinel subtraction, whitespace-only zero, arbitrary/32-bit-wrap values); `doc/iterate_many.md:603` newline_delimited skip/validation semantics vs `ondemand/document_stream-inl.h:375-379,399-433`; `doc/iterate_many.md:524-560` comma_delimited limitations vs `src/generic/stage1/find_next_document_index.h:321-416`, `json_structural_indexer.h:477-512`, `src/fallback.cpp:421-453`; `doc/iterate_many.md:629-644` comma_delimited_array stripping/offsets vs `generic/ondemand/parser-inl.h:509-533`, `dom/parser-inl.h:228-253`; `doc/builder.md:210-240` `serialize_tag`/`has_custom_serialization` exist (`json_string_builder.h:22-36`).
+- Not checked before stop: `doc/ondemand_design.md`, README claims, `doc/sjmin.md` vs `tools/sjmin.cpp:95` stdin message; full compile checks of remaining snippet candidates.
+
+## Header sweep/ODR results (agent G5, partial)
+
+- **No new verified findings.**
+- E3 sweep `/tmp/sweep_results.txt` (115 subheaders, 30 FAIL names) triage: clusters are expected/known — M4-W2-15 (`dom/document_stream.h:292` on e148475 still missing `internal/dom_parser_implementation.h`, affecting `dom/document_stream.h`, `-inl.h`, `dom/parser-inl.h`, `dom/fractured_json-inl.h`); generic fragments (`generic/builder/*` needs `simdjson::validate_utf8` at `json_string_builder-inl.h:711`; `generic/ondemand/*` depends on non-generic deps); kernel fragments (`fallback|haswell|icelake|westmere/builder.h` and `.../ondemand.h` included only after `builtin.h`).
+- **Suspicious, needs e148475 re-run:** `include/simdjson/internal/fast_float.h` standalone fails at `:5095` because `SIMDJSON_DISABLE_GCC_WARNING` is undefined without `compiler_check`/`common_defs`; likely genuine header self-containment gap in an installed internal header, not previously reported (not verified on e148475).
+- **ODR two-TU check:** built `/tmp/g5_simdjson.o`; two TUs including `simdjson.h` with DOM parse/minify, On-Demand iterate, `builder::string_builder` append/to_json compiled cleanly with `-c` (a_rc=0, b_rc=0); link failed only due to no `main` in probe TUs (full link verdict not reached).
+- **Spine:** `include/simdjson.h` transitively reaches 239/240 headers under `include/simdjson/`; unreachable deprecated `jsonioutil.h` and `simdjson/simdjson.h`; `src/simdjson.cpp` reaches all 46 files under `src/`. DOM `-inl.h` cycles (`element-inl.h<->object-inl.h`, `document_stream-inl.h<->parser-inl.h`) are guarded; E3 reported standalone OK in C++11/C++17.
+- `getInt<...>` grep outside `fuzz/`: no matches; integer APIs (`get_uint8/16/32/64`, `narrow_integer<T>` at `value-inl.h:22,131-138`, `document-inl.h:262-269`) range-check.
+- Not completed: re-run suspicious sweep failures on e148475; exceptions-off TU probe; ODR link with real `main`; clang++ 18 matrix; standalone compile of DOM cycles on e148475.
+
+## Status
+Wave 7 closed early on user instruction. Reports returned from G1, G2, G4, G5; G3 (streaming runtime), G6 (benchmark bodies), G7 (builder/reflection probes) did not return before this consolidation cutoff. All nine previous waves remain in this issue; no finding was fixed by e148475.
