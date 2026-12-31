@@ -644,3 +644,117 @@ Wave 4 returned reports from D1, D2, D3, D5. D4, D6, D7 (and completion of D1 fi
 - **`iterator::source()` scalar branch (candidate 1):** proven safe statically and by runtime harness (whitespace-delimited scalar/container streams, batch sizes 32-40, nonzero trailing padding -> exact `source()` slices, no error, no OOB/underflow). Root structural index is always `< n_structural_indexes`, and `[n]`/`[n+1]` sentinels are written by `end_batch_before_invalid_tail` (`document_stream-inl.h:578-595`) and allocation reserves `capacity rounded + 9` (`dom_parser_implementation.h:90-100`).
 - **Candidate 3 (`source()`/`truncated_bytes()` under CAPACITY/errors):** `source()` error branch returns `buf + current_index()` for `len - current_index()`; `truncated_bytes()` has special CAPACITY handling (`document_stream-inl.h:174-180`). Mid-stream CAPACITY harness gave `truncated_bytes() == 60 == len - batch_start` for 68-byte input, matching the documented contract; header docs at `document_stream.h:119-129` exclude non-meaningful calls before end-of-stream.
 - **Candidates 4/5/6** (multi-stream same-parser interleaving, `parser::threaded` toggling, `abandon()`/`rewind()` in streams, dev-check string-read tracking): reviewed constructor `use_thread` snapshot, parser setting propagation, threaded swap/load logic, dev-check string-read tracking; no confirmed bug. Not fully runtime-exercised; remaining: dedicated TSAN/dev-check coverage; two harness format cases produced unexpected `UTF8_ERROR` with nonzero padding, not distinguished from harness construction issue (recheck `comma_delimited`/`json_sequence` with nonzero padding).
+
+---
+
+# Machine 4 - Night audit report - wave 5
+
+Wave 5 window: 16:06-16:48 UTC, 2026-12-31. Baseline: upstream `origin/master` `7ed5fb4` (all findings verified there). Static audit plus standalone compile/runtime probes in extracted origin/master trees; no repo changes, no CMake builds.
+
+Agents (7 disjoint slices):
+
+1. Apply and validate minimal fix patches in a /tmp scratch copy
+2. Full compile matrix and portability
+3. Header-guard/include-cycle/subheader self-containment sweep
+4. Streaming candidate runtime verification
+5. Fuzz harness line-by-line audit
+6. Builder/reflection/fractured remaining
+7. Systematic doc code-block compile and benchmark remainder
+
+## Findings
+
+### M4-W5-01: `builder::string_builder::append(bool)` fails to compile in C++11/C++14 (`std::make_unsigned<bool>` incomplete) (P2, portability/compile error)
+- **Location:** `include/simdjson/generic/builder/json_string_builder-inl.h:208` and `:219`.
+- **Evidence:** compiling `simdjson::builder::string_builder sb; sb.append(true);` fails in C++11 and C++14 with `error: invalid use of incomplete type 'struct std::make_unsigned<bool>'` at lines 208 and 219 (`append(number_type)` with `number_type = bool` takes the unsigned-integer branch in the pre-C++17 fallback). Verified independently on origin/master headers: `g++ -std=c++11`, `-std=c++14` FAIL with the same error (also C++11 `-fno-exceptions -DSIMDJSON_EXCEPTIONS=0`); `-std=c++17` and `-std=c++20` PASS (via `if constexpr`). The class comment documents booleans mapped to `false`/`true`, and the public library targets C++11.
+- **Suggested fix:** special-case `bool` before `std::make_unsigned` (separate `append(bool)` overload or tag dispatch), avoiding instantiation of `make_unsigned<bool>`.
+- **Confidence:** high (exact compiler diagnostics on origin/master across standards).
+
+## Compile matrix and portability results (agent E2)
+
+Top-level headers (`g++ -fsyntax-only` over all 37 `include/simdjson/*.h`, sequential nice -n 19), C++11/14/17/20 and C++11/C++17 `-fno-exceptions -DSIMDJSON_EXCEPTIONS=0`:
+
+- **Arch kernel headers** (`arm64.h`, `lasx.h`, `lsx.h`, `ppc64.h`, `rvv-vls.h`): FAIL on x86_64 for missing intrinsics headers (`arm_neon.h`, `lsxintrin.h`, `altivec.h`, `riscv_vector.h`) - expected; kernel headers are not standalone public headers.
+- **Known failures:** `convert.h`, `convert-inl.h`, `ondemand.h` (M4-W2-15, `try_pad_with_reserve` not a member of `simdjson::internal`); `dom.h` (M4-W2-15, incomplete `simdjson::internal::dom_parser_implementation`); `padded_string_view.h`/`-inl.h` FAIL in C++17 and C++20 only (M4-W3-04, incomplete `padded_string`), PASS C++11/14.
+- **All remaining 27 top-level headers** (annotations, base, buffer_allocator, builder, builtin, common_defs, compiler_check, compile_time_json, compile_time_json-inl, concepts, constevalutil, error, error-inl, fallback, haswell, icelake, implementation_detection, implementation, jsonioutil, jsonpathutil, minify, padded_string, padded_string-inl, portability, simdjson.h, simdjson_version, westmere) PASS in C++11/14/17/20 and C++11/C++17 no-exceptions, except the E2-W5-01 instantiation failure of `builder::string_builder::append(bool)` in C++11/14. `simdjson.h` itself passes syntax-only in all standards (only pre-existing `error_message` "used but never defined" warning standalone).
+- C++11 no-exceptions instantiation TU (`/tmp/e2_tu1.cpp`) exercised DOM `parse`/access/`parse_many`, `minify`, `strip_comments`, On-Demand `iterate`/`iterate_many`/field iteration, `to_json_string`, `builder::string_builder`, `to_json`; compilation blocked only by M4-W5-01 (and a test-code misuse `to_string(42)`), everything before the builder instantiation compiled including C++11 `std::string_view` backfill.
+- Not completed before hard stop: two-TU ODR link check; MSVC/MinGW static branch review; char-signedness/endianness review; subheader matrix beyond top-level; clang++ matrix.
+
+## Minimal-fix validation status (agent E1)
+
+E1 copied `/tmp/c4tree` to `/tmp/e1fix` and inspected all target code paths, callers, On-Demand iterator state machine, `jsonpathutil.h`, and affected tests, but did not apply patches or rerun repros before the hard stop. Status:
+
+- **M4-W1-05:** safe minimal loop over every `~` in both `include/simdjson/dom/element-inl.h:505-520` and `include/simdjson/generic/ondemand/value-inl.h:406-424`; must start next search at `escape + 1` so `~~` is caught and check `escape + 1 >= size()`. Existing tests cover single-tilde invalid only (`tests/dom/pointercheck.cpp:216-217`, `tests/ondemand/ondemand_json_pointer_tests.cpp:442-446`); add `/x~0~`, `/a~0~2`.
+- **M4-W1-22:** safe minimal guard at `include/simdjson/generic/ondemand/parser-inl.h:233`: `if (capacity() < json.length() || !string_buf || !implementation)`; mirrors `iterate()` (`:92`) and `allocate()` guard. Note stale `_capacity` remains after defaulted move (a `size_reset_on_move` would be a larger change).
+- **M4-W3-04:** safe header-only fix: add `#include "simdjson/padded_string.h"` to `include/simdjson/padded_string_view.h`; add standalone C++17 compile test.
+- **M4-W2-10:** **risk note for arrays** - `object::iter`/`array::iter` are past value start; for arrays `started_array()` called `descend_to(depth()+1)`, so constructing `value(array.iter)` and calling `raw_json()`/`get_array()` may trip `assert_at_container_start()` in Debug/development checks (depth mismatch). A correct fix may need the pre-start iterator state or `start()`/`started()` distinction rather than plain `value(iter)` for arrays; must be runtime-tested with `SIMDJSON_DEVELOPMENT_CHECKS`. Test `tests/ondemand/ondemand_json_pointer_tests.cpp:396-405` explicitly asserts `INVALID_JSON_POINTER` for empty pointer on `obj`/`arr` and must be updated; `value.at_pointer("")` checks at `:408-421` stay.
+- **M4-W1-06:** needs care (bracket-quoted empty key `$['']` is valid and must stay accepted; wildcard fallback double-handling at `jsonpathutil.h:308-322` can classify empty/invalid rest as pointer); byte-unchanged `/tmp/e1fix`.
+- Repo untouched; `/tmp/d1` repros and `/tmp/c4` objects unchanged.
+
+## Status
+Wave 5 returned reports from E1, E2 at this point; E3-E7 (header sweep, streaming runtime, fuzz harnesses, builder/reflection/fractured, doc snippets/benchmarks) will be appended as late additions when they arrive.
+
+## Additional wave-5 findings (agents E5, E7)
+
+### M4-W5-02: `fuzz_builder` structured seed corpus is misaligned with the harness (P2, fuzz coverage bug)
+- **Location:** `fuzz/fuzz_builder.cpp:225`, `:269`; `fuzz/gen_builder_corpus.py:37-50`, `:92-96`, `:111-145`; root cause `fuzz/FuzzUtils.h:59-69`.
+- **Evidence:** `FuzzData::getInt<0,255>()` has `range = 256`; `FuzzUtils.h:64` tests `if(range<256)` (false) and `:66` tests `range<65536` (true), so it consumes a `uint16_t` (2 bytes), not 1 byte. The harness reads the opcode at `fuzz_builder.cpp:225` with `getInt<0,255>() % 16` and the int8 payload at `:269` with `getInt<0,255>() - 128`, both consuming 2 bytes. `gen_builder_corpus.py` writes one byte per opcode (`:58`, `:61`, `:64`, `:77`, ...) and one byte for int8 (`:111-116`) while its header (`:5-9`) claims to mirror consumption "EXACTLY". Example `s_int_array` bytes `[02, C8, 64, 00, 03]`: opcode reads `0xC802 % 16 == 2` (start array, consuming bytes 0-1), next `[64,00] % 16 == 4` (raw comma), next `[07,64] % 16 == 7` (int8, consuming bytes 5-6 `[00,03]`), exhausting the seed; the intended three ints and end-array never happen. All 11 seeds in `SEEDS` (`gen_builder_corpus.py:263-275`) are affected.
+- **Suggested fix:** change the harness to one-byte reads (`fd.get<uint8_t>() % 16` for opcode, `static_cast<int8_t>(fd.get<uint8_t>())` for int8), or encode 2-byte little-endian fields in the generator; fix misleading comments (`FuzzUtils.h:57-63`, `fuzz_fractured_json.cpp:83-84`).
+- **Confidence:** high.
+
+### M4-W5-03: `fuzz_fractured_json` options consume 20 bytes, not the 15 bytes the generator emits (P2, fuzz coverage bug)
+- **Location:** `fuzz/fuzz_fractured_json.cpp:83-119` (`:88`, `:90`, `:92`, `:94`, `:98`); `fuzz/gen_fractured_json_corpus.py:20-51`, `:156`.
+- **Evidence:** same `getInt<0,255>` two-byte behavior (`FuzzUtils.h:59-69`). `make_options` reads five `getInt<0,255>()` fields (2 bytes each = 10) plus ten one-byte fields = 20 bytes, while the generator writes 15 single-byte values (`:35-51`) then the document (`:156`). Comment (`fuzz_fractured_json.cpp:83-84`, `gen_fractured_json_corpus.py:9-10`) says 15. For every seed longer than 5 document bytes, lane B (`fuzz_fractured_json.cpp:187-196`) calls `fd.remainder_as_stringview()` 5 bytes into the document, which fails to parse (e.g. `USERS` seed loses `[{"id`). Every seed is rejected by lane B and option values are misaligned (e.g. `always_expand_depth` gets `min_compact_array_row_items` byte), so crafted table/compact-multiline/padding strategies are never exercised.
+- **Suggested fix:** use `static_cast<size_t>(fd.get<uint8_t>())` (or `getInt<0,254>()`) for 0..255 option fields so the 15-byte layout matches, and correct the comment; or write 2-byte little-endian fields in the generator.
+- **Confidence:** high.
+
+### M4-W5-04: `get_stringview` rejects strings that exactly consume the remaining input (P3, fuzzer utility off-by-one)
+- **Location:** `fuzz/FuzzUtils.h:89-106`, specifically `:94` (`if(ulen<Size)`).
+- **Evidence:** `get_stringview<Min,Max>()` reads `len` then requires `ulen<Size`; when `ulen == Size` (payload exactly the rest of input) the condition is false, sets `Data=nullptr, Size=0` and returns an empty view, discarding valid remaining bytes. Affects `fuzz_builder.cpp:67,204,207,296` and any future use; a valid last key/string at end-of-input is never tested.
+- **Suggested fix:** `if (ulen <= Size)` (with `Data += ulen; Size -= ulen;`).
+- **Confidence:** high.
+
+### M4-W5-05: `fuzz_minifyimpl` allocates destination buffer without required `SIMDJSON_PADDING` (P2, harness contract violation/possible UB)
+- **Location:** `fuzz/fuzz_minifyimpl.cpp:24-28`.
+- **Evidence:** `Buffer ret(Size);` allocates exactly `Size` bytes (`ret.data()` null for `Size==0`), then `impl->minify(Data, Size, ret.data(), retsize)`. Public contract `include/simdjson/implementation.h:110-116` states `dst` MUST be allocated up to `len + SIMDJSON_PADDING` bytes. The harness only checks `retsize <= Size` at `:33`. For `Size==0` it passes `nullptr` as `dst`; if the minifier writes padding bytes it is an OOB write.
+- **Suggested fix:** allocate `ret(Size + SIMDJSON_PADDING)` (or `padded_string`/`unique_ptr<char[]>` of `Size + SIMDJSON_PADDING`) before calling `minify`, then resize to `retsize`.
+- **Confidence:** medium-high (static contract violation; no sanitizer run).
+
+### M4-W5-06: `fuzz_builder` non-finite quarantine is unnecessary under default build and skips coverage (P3, stale rationale/coverage)
+- **Location:** `fuzz/fuzz_builder.cpp:275-288` (comment `:280-287`); `fuzz/gen_builder_corpus.py:181-188`.
+- **Evidence:** comment claims the float path bypasses `write_double`'s non-finite handling when `SIMDJSON_ENABLE_NAN_INF` is off and emits out-of-range text. Source contradicts: `SIMDJSON_ENABLE_NAN_INF` defaults to 0 (`CMakeLists.txt:355`, `common_defs.h:60-61`), and `string_builder::append` has an explicit `#else` branch at `json_string_builder-inl.h:260-266` writing `"null"` for non-finite doubles (`tests/builder/builder_string_builder_tests.cpp:353` documents it). The harness skips all non-finite values (`:285-287`), so neither the null-writing branch nor `s_doubles` NaN/inf seeds (`gen_builder_corpus.py:183-185`) are exercised.
+- **Suggested fix:** gate quarantine on `#if SIMDJSON_ENABLE_NAN_INF` and otherwise feed non-finite doubles through the normal emitter asserting reparse succeeds (expect `null`); update comment.
+- **Confidence:** high.
+
+### M4-W5-07: `fuzz_padded` uses fixed `/dev/shm` path and debug `assert(file)` (P3, harness portability)
+- **Location:** `fuzz/fuzz_padded.cpp:39-49`.
+- **Evidence:** every input with `action==5` writes hard-coded `/dev/shm/fuzz_padded.tmp` and asserts `file` (`:44`) and `file.tellp()==ssize` (`:47`). CI/OSS-Fuzz replay (`CMAKE_BUILD_TYPE=Debug`, `fuzz/ossfuzz.sh:28`) keeps asserts enabled; on systems without writable `/dev/shm` this aborts on 1/11 inputs as a false crash. Concurrent fuzzer processes race on the same file; file is never removed.
+- **Suggested fix:** unique per-process path (`mkstemp`/`std::filesystem::temp_directory_path()` or `TMPDIR`); check stream state and return early instead of `assert`; unlink the file.
+- **Confidence:** medium.
+
+### M4-W5-08: `doc/basics.md` snippet calls non-static `get_parser()` through the type (P3, doc snippet compile error)
+- **Location:** `doc/basics.md:242`.
+- **Evidence:** snippet is `ondemand::document doc = ondemand::parser.get_parser().iterate(json);`; compiling against extracted origin/master with `g++ -std=c++17 -fsyntax-only` fails: `error: expected primary-expression before '.' token` at `ondemand::parser.get_parser()`. Failure independent of namespace prelude.
+- **Suggested fix:** declare `ondemand::parser parser; ondemand::document doc = parser.iterate(json);`.
+- **Confidence:** high that snippet is wrong; not previously reported.
+
+### M4-W5-09: `bench_sliced` silently swallows parse/document errors and never verifies document count (P3, benchmark methodology)
+- **Location:** `benchmark/bench_stream_formats.cpp`, `bench_sliced<which>` template (exact line numbers not pinned before cutoff; code quoted below).
+- **Evidence:** inside each worker thread:
+  ```cpp
+  ondemand::document_stream docs;
+  if (parser.iterate_many(piece, piece.size(), format).get(docs)) { continue; }
+  for (auto doc : docs) {
+    uint64_t id;
+    if (!doc["id"].get_uint64().get(id)) { local += id; }
+  }
+  ```
+  `iterate_many` failures skip the slice silently; per-document failures are silently omitted from `local`. Unlike `bench_spaced_ondemand`/`bench_spaced_dom`, which call `state.SkipWithError` and check `count != dataset.count`, `bench_sliced` reports throughput (`SetBytesProcessed` over full dataset) even if slices/documents failed; a parse regression would appear as a faster benchmark with no error.
+- **Suggested fix:** on `iterate_many` or document read failure, record error (per-slice flag/atomic) and call `state.SkipWithError(error_message(error))` after joining; count successfully parsed documents and fail on mismatch (sum expected over non-empty slices).
+- **Confidence:** medium-high (logic visible; line numbers unverified at cutoff).
+
+## Wave-5 clean/partial notes (E5, E7)
+- **E5 fuzz harness sweep:** `fuzz_atpath.cpp`, `fuzz_atpointer.cpp`, `fuzz_dump.cpp`, `fuzz_dump_raw_tape.cpp`, `fuzz_print_json.cpp`, `fuzz_parser.cpp`, `fuzz_element.cpp`, `fuzz_implementations.cpp`, `fuzz_utf8.cpp`, `fuzz_minify.cpp`, `fuzz_ondemand.cpp`, `fuzz_fractured_json.cpp` property/budget logic, `fuzz_builder.cpp` state machine, `fuzz/build_corpus.sh`, `quick_check.sh`, `measure_coverage.sh`, `minimize_and_cleanse.sh`, `ossfuzz.sh`, `build_fuzzer_variants.sh`, `build_like_ossfuzz.sh`, `FuzzUtils.h` other utilities. Not audited: benchmark/bench_*.cpp bodies, `benchmark/static_reflect/*`, `benchmark/json_benchmark/*` (avoiding M4-W4-02), `fuzz/Fuzzing.md`.
+- **E7 doc snippets:** 369 fenced blocks extracted from README.md and 20 doc/*.md; 307 cpp/c++. First bulk compile pass was invalidated by an ambiguous `using namespace simdjson; using namespace simdjson::ondemand;` PCH prelude (270/307 failures mostly `parser` ambiguity); only `doc/basics.md:242` confirmed independent. Remaining: re-run snippets with a non-ambiguous prelude and triage genuine errors vs fragments; verify `doc/iterate_many.md` claims statically; benchmarks `bench_stream_formats.cpp`, `bench_ondemand_walk.cpp`, `bench_small_documents.cpp` read (only E7-F2 confirmed), rest not reached. Unresolved lead: `bench_small_documents.cpp` invalid cases `"truex"`, `"1.2.3"`, `"{\"a\":1"` rely on `parser.iterate(json).get(doc)`/`read_ondemand` returning error, but `read_ondemand` does not call `at_end()`, so `"truex"` may report success and trip `unexpected success`/`SkipWithError` — needs check.
+
+## Late wave-5 pending
+E3 (header guards/include cycles), E4 (streaming runtime), E6 (builder/reflection/fractured remaining) had not returned at publication; additions will be appended as comments/updates.
