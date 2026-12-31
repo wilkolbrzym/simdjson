@@ -323,9 +323,9 @@ Execution-focused follow-up. Results obtained:
 
 ### Measured optimization win: H3 (unpadded adjacent escape loops)
 - H3 variant built from `/tmp/audit-m3/fix-num-str` (parse_string_safe adjacent `\u` and simple-escape loops with `buf_end` guards) as Release library `/tmp/build-fix-num-str-rel/libsimdjson.a`; benchmark h3 linked against patched headers+lib. 9 interleaved rounds, CPU-pinned, host load ~7.1-7.9 (still shared/noisy, but CPU-time deltas are consistent):
-  - `dom_unpadded_u` (unpadded DOM parse of repeated `\u0041` string): base median 2291.6 ns CPU -> variant 1934.9 ns CPU, **-11.72% CPU** (-11.88% wall; min delta -31.0%); checksum OK.
-  - `dom_unpadded_simple` (unpadded DOM parse of repeated `\n\t\"\\` string): base median 6615.8 ns CPU -> variant 1895.5 ns CPU, **-71.35% CPU** (-71.23% wall; min delta -74.8%); checksum OK.
-- This is the only measured frontend win from the audit; the patch is the parse_string_safe adjacent-escape loop change validated in wave 5.
+  - `dom_unpadded_u` (unpadded DOM parse of repeated `\u0041` string): base median 2291.6 ns CPU -> variant 1934.9 ns CPU, **-11.72% CPU** in batch 2 and **-18.70% CPU** in batch 1 (-11.88%/-17.4% wall; min deltas -31.0%/-18.9%); checksum OK. Treat as a 12-19% range.
+  - `dom_unpadded_simple` (unpadded DOM parse of repeated `\n\t\"\\` string): base median 6615.8 ns CPU -> variant 1895.5 ns CPU, **-71.35% CPU** in batch 2 and -71.41% in batch 1 (-71.23%/-73.0% wall; min delta -74.8%); checksum OK.
+- Controls with identical code confirmed the H3 signal is outside noise: dom_twitter +0.25% CPU, od_validate_twitter -1.35% CPU. This is the only measured frontend win from the audit; the patch is the parse_string_safe adjacent-escape loop change validated in wave 5.
 - H1 re-check with CPU-time driver (7 rounds, load 4.2-9.3): dom_twitter CPU -1.89% (min -3.37%), dom_citm +1.78% (min -1.14%), dom_recipe -4.93% (min -0.67%), unaffected control od_validate_twitter -0.31% (min +0.44%). H1 remains inconclusive/minor; no reliable speedup claim under host noise.
 
 ### Cross-check against latest upstream master e148475 and duplicate audit
@@ -346,3 +346,4 @@ Execution-focused follow-up. Results obtained:
 - All other findings are P3 low-severity/hardening/private-API issues listed above; the single measured optimization win is H3 (-11.7% CPU on unpadded repeated \u escapes, -71.4% CPU on unpadded repeated simple escapes).
 - Scratch patches validated: fix-dom-od (11 files, 236 lines, built and runtime-verified for all patch items with identical regression corpus outputs) and fix-num-str (3 files, 193 lines, built and differentially verified with only the intended token-helper change). Neither patch was pushed; only reports are on the fork.
 - Stop instruction received during this wave: no new waves were started; this report is the final Machine 3 contribution for the consolidated report assembled by Machine 2.
+- ID mapping note: M3-W4-OOM-2 and OOM-3 are subcases of M3-W1-DOMAPI-2 (at_path conversion and wildcard path allocation); M3-W4-OOM-4 is documented noexcept-terminate behavior and not a new bug; M3-W4-OOM-5 is static/unconfirmed. No POP-1..3 IDs exist in any Machine 3 artifact. All finding line numbers above refer to the audited base 7ed5fb4; for later e148475 only the numberparsing.h shifts noted in the cross-check paragraph apply.
