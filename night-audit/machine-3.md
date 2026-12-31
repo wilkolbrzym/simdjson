@@ -268,6 +268,55 @@ fast_float 9.0.2 audit (agent fastfloat): no new actionable finding. Previously 
 - perf: H1 patch completed in `/tmp/audit-m3/perf-variant-h1` and the Release variant library built successfully at 16:20 (`/tmp/build-audit-perf-h1/libsimdjson.a`); benchmark relink and driver run deferred to wave 5 because the build finished after the investigation cutoff.
 - fuzz-num-strings and stress agents executed 0 cases (setup/API inspection consumed the window under host load); wave 5 runs compact harnesses. verify-p2 re-confirmed all items statically with exact line numbers; no new findings.
 
-## Wave 5
+## Wave 5 (16:33-17:15 UTC)
 
-In progress (16:33-17:15 UTC): execute H1 benchmark measurements, finish build/runtime validation of both scratch fix patches, run the numbers/strings ASan differential harness and parser stress/corpus, complete runtime verification of the P2/P3 list, and finish exceptions-off/C++11 checks. Results will be appended to this report.
+Execution-focused follow-up. Results obtained:
+
+### Clean fuzz campaign: 2,288,119 DOM vs On-Demand differential cases
+- Fixed harness (0x1E separators) `/tmp/audit-m3/wave4/fuzz-dom-od/fuzz_w3` ran 4 seeds x 120 seconds plus smoke under ASan+UBSan Debug dev-checks library:
+  - seed 0x12345678: 531,304 cases
+  - seed 0xdeadbeef: 504,047 cases
+  - seed 0xcafebabe: 637,159 cases
+  - seed 0x0123456789abcdef: 604,430 cases
+  - smoke: 11,179 cases
+  - Total 2,288,119 cases; DOM and On-Demand accepted the identical 168,440 inputs; all divergence counters (`div_accept`, `div_value`, `div_unpadded`, `div_od_validate`, `div_ser`) were 0; no crashes, ASan/UBSan reports, assertions, or hangs. Remaining coverage gaps: one-pass `parser::visit()` on <=32-byte root containers and a separate recursive On-Demand `get_*` traversal.
+
+### Scratch fix validation: DOM/On-Demand patch (11 files, 236 lines)
+- Patched Debug dev-checks library built cleanly: `/tmp/build-fix-dom-od/libsimdjson.a` (exit 0, no warnings).
+- Coordinator runtime differential harness (`/tmp/audit-m3/wave5/fixdom/harness.cpp`, C++20, DEV checks) baseline vs patched:
+  - dump_raw_tape: base `ok=0 stream_len=252` -> patched `ok=1 stream_len=283`.
+  - escape_json_string fill: base `after=48 out=[a\u00010007]` -> patched `after=32 out=[a\u0001   7]`.
+  - cross-doc element equality: base `elem cross_eq=1 arr_it cross_eq=1 obj_it cross_eq=1` -> patched `0/0/0`; same-doc equality/inequality and begin()==begin() preserved (`1/1`).
+  - array::raw_json inside live range loop: base `err=0` -> patched `err=26` (OUT_OF_ORDER_ITERATION), matching object raw_json (`err=26` in both).
+  - default-constructed array_range/object_range range-for: base core dump `rc=139` -> patched `err=0`, `iterated n=0`.
+  - locked/error range (array locked by live begin()): base core dump `rc=139` -> patched `locked_error_range err=26`, `iterated n=0`. This confirms both default and error-range crash variants of M3-W2-VALEDGE-1.
+  - object::count_fields in active loop: base `err=0 count=1` -> patched `err=26 count=0`. object::for_each<"a"> while locked: base `err=0 matched=1` -> patched `err=26 matched=0`.
+  - `parser::iterate_raw(empty)` on a fresh parser: base core dump `rc=139` -> patched `err=13` (EMPTY). NOTE: `iterate_raw` carries `@private` in parser.h, so this is an internal/private API crash; the wave-1 ODCORE-2 wording should be read with that scope.
+  - default-constructed `ondemand::value`: base `visit`/`for_each_at_path_with_wildcard` core dump `rc=139` -> patched `err=12` (UNINITIALIZED), `events=0`, `n=0`. Confirms crash path for ODCORE-1/ODCORE2-1 on default/abandoned value; the specific `value::visit` abandoned-document sequence remains unverified separately.
+  - Regression corpus: twitter.json, citm_catalog.json, recipe_book.json outputs identical baseline vs patched (DOM err, serialized length/sum, OD iterate/validate/visit event counts: 29573/85035/1564 events; ser sums 49018882/38169701/1346799).
+- Patch review notes: patch touches 11 files (not 10); `value::for_each_at_path_with_wildcard("$", cb)` still invokes callback on default/abandoned value without aliveness check; dump_raw_tape comment slightly stale; escape_json_string fill restore is not exception-safe if stream exceptions are enabled.
+
+### Scratch fix validation: numbers/strings patch (3 files, 193 lines)
+- Patched Debug dev-checks library `/tmp/build-fix-num-str/libsimdjson.a` built cleanly (EXIT=0 at 16:06).
+- Coordinator differential harness (C++20, `/tmp/audit-m3/wave5/fixnum/harness.cpp`) baseline vs patched: output diff is exactly one line: `parse_int64_token/parse_uint64_token("0123")` baseline `SUCCESS out=0 cons=1` -> patched `UNINITIALIZED(12) cons=4`; all other cases identical: 16 double/exponent cases (including 1e9999999999999999999, 1e-9999999999999999999, 0e..., 1e00000000000000000001, 1e308/1e309, 1e-324/1e-325, bigint, -0.0), token helpers on "0","-0","12345","9999999999999999999","9223372036854775807", and 10 escape/surrogate/adjacent-\u docs parsed padded + unpadded DOM and On-Demand (byte-for-byte hex outputs equal). No regressions observed.
+
+### OOM/noexcept, exceptions-off and C++11 (wave-4 agent report completed)
+- See M3-W4-OOM-1..5 above: `at_pointer` long escaped key, `at_path` long path, and `at_path_with_wildcard` terminate on OOM in noexcept APIs (fail_at 1..5, rc=134); DOM parse/parse_unpadded/realloc, On-Demand allocate/iterate return MEMALLOC and recover; custom allocator recovery works; to_string/minify/prettify propagate catchable bad_alloc.
+- Exceptions-off library built at `/tmp/build-audit-noexc/libsimdjson.a`; `-fno-exceptions -DSIMDJSON_EXCEPTIONS=0` harness ran cleanly (`NOEXC_RC=0`) exercising DOM parse/parse_unpadded/at_pointer/at_path/to_string/minify/prettify and On-Demand iterate/get_object/find_field_unordered().get_string(); no Machine 3 header compile errors.
+- C++11 check (`-std=c++11`) compiled and ran (`dom ok 25`, `od err=0`, rc 0) against master headers/library; single-TU check only, library itself built C++17 by CMake.
+
+### Parser stress / edge corpus (wave-5 agent run log)
+- 275 curated corpus cases (DOM padded/unpadded, On-Demand iterate/validate/visit, one-pass parser::visit, checksum/visit comparison) plus DOM reuse (240 iterations, allocation/depth changes), On-Demand reuse (260 iterations, malformed docs/realloc/rewind/validate/visit), and buffer-view phases completed under ASan+UBSan, `EXIT=0`, no sanitizer reports or crashes.
+- Logged differences were triaged as harness expectations/documentation, not new library bugs: big-integer DOM parse returns BIGINT_ERROR while On-Demand `validate()` succeeds (validate documents number checks as `get_double()` semantics; DOM/OD visit agree on BIGINT_ERROR); one malformed input `[[]` gives NUMBER_ERROR padded vs TAPE_ERROR unpadded (both reject); On-Demand key lookup does not unescape keys (documented raw-key lookup in `document.h:559`, so `doc["a\nb"]` on JSON key `"a\\nb"` returns NO_SUCH_FIELD); `REUSE_OD_VALIDATE_FAIL` entries occur only after the harness itself calls `parser.allocate(4096, depth)` with depth 1/2, so later DEPTH_ERROR is expected.
+
+### Performance measurement (H1) and status of H3
+- H1 variant (`open_containers` pointer cached in `json_iterator` + 5 tape_builder uses) built into `/tmp/build-audit-perf-h1/libsimdjson.a`; bench checksums match baseline on all workloads.
+- Measurements on the shared, heavily loaded host were noise-dominated:
+  - 5-round driver: dom_twitter median -9.80%, dom_citm -11.69%, dom_recipe -1.94%; controls od_validate_twitter -1.09%, od_validate_recipe -1.17%; min deltas -1.65%/-0.83%/+0.54%.
+  - 15-round driver: dom_twitter median -1.14%, dom_citm -1.71%; unaffected control od_root median -6.40% (min -0.95%).
+  - Longer pinned runs (load 7.6): dom_twitter +6.92%, dom_citm +91.99%, dom_recipe -25.69%; unaffected control od_validate_twitter +60.56% (min -6.04%).
+- Conclusion: do not claim a speedup for H1 from these runs; host noise dominates and control workloads (identical code in both binaries) show comparable swings. A reliable evaluation needs an isolated machine with fixed CPU frequency and many interleaved rounds. H3 Release variant measurement is scheduled in wave 6.
+
+## Wave 6
+
+In progress (17:05-17:55 UTC): exceptions-vs-error-code API parity audit, cross-check of all Machine 3 findings against latest upstream master e148475 and upstream issues/duplicates, H3 Release measurement and H1 re-check, and any remaining verification items. Results will be appended to this report.
