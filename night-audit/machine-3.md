@@ -239,6 +239,35 @@ fast_float 9.0.2 audit (agent fastfloat): no new actionable finding. Previously 
 - On-Demand verify agent wrote repro sources r1-r7 under `/tmp/audit-m3/wave3/verify-od/` but did not compile/run them; wave 4 verify agent runs them.
 - units: no new P1/P2 findings outside the already-listed candidates were confirmed in wave 3.
 
-## Wave 4
+## Wave 4 (15:50-16:30 UTC)
 
-In progress (15:50-16:30 UTC): executing the differential/ASan fuzz harnesses (DOM vs On-Demand, numbers/strings), runtime verification of ranges/wildcard/lock items, OOM and exceptions-off/C++11 audit, parser stress/spec corpus, building and diff-testing the two scratch fix patches, and interleaved Release measurements for H1/H3. Results will be appended to this report.
+7 agents: DOM vs On-Demand differential fuzzing (ASan+UBSan), numbers/strings fuzzing, runtime verification of P2/P3 items, OOM/noexcept and exceptions-off/C++11 audit, scratch fix build/test (numbers/strings), frontend performance measurement, parser stress/spec corpus. Host load average was ~13 on 4 CPUs for much of the wave, so several agents did not reach execution; wave 5 is executing their prepared artifacts.
+
+### Results actually obtained in wave 4
+
+#### M3-W4-FUZZDOMOD (clean fuzz campaign): 178,150 cases, 0 findings
+- Harness `/tmp/audit-m3/wave4/fuzz-dom-od/fuzz_w3.cpp` ran 178,150 mutated inputs (seed 0x12345678) in about 90 seconds under the Debug ASan+UBSan library with `SIMDJSON_DEVELOPMENT_CHECKS=ON`.
+- DOM accepted 13,219 inputs; On-Demand accepted 13,219; both accepted the same set: 0 accept divergences, 0 padded-unpadded divergences, 0 `validate()`/`visit()` divergences.
+- No crashes, sanitizer errors, assertion failures, or hangs; process exited 0.
+- The 5,902 `DIV_VALUE` and 5,902 `DIV_SER` log blocks were a harness formatting artifact (DOM summary emitted commas after container elements, On-Demand visitor summary did not); offline normalization of both sides showed equality for all 11,804 blocks, including serialization round-trips. No library divergence.
+- Coverage gaps: one-pass `parser::visit()` on <=32-byte root containers and a separate recursive `get_*` On-Demand traversal were not exercised. Fixed harness with 0x1E separators is compiled at `/tmp/audit-m3/wave4/fuzz-dom-od/fuzz_w3`, not yet rerun.
+
+#### M3-W4-OOM-1 (P3, runtime-confirmed): `noexcept` DOM navigation APIs terminate on allocation failure
+- Confirmed DOMAPI-2 with a failing `operator new` harness (`/tmp/audit-m3/wave4/oom-noexc/oom_harness.cpp`; matrix in `matrix.txt`):
+  - `element::at_pointer` with a long escaped segment, fail on allocation 1: exit code 134, `terminate called after throwing an instance of 'std::bad_alloc'`.
+  - `element::at_path` with a long path, fail on allocation 1: exit code 134, `std::terminate`.
+  - `element::at_path_with_wildcard`, fail on allocations 1..5: exit code 134, `std::terminate` (six allocations total on success).
+  - `escape_json_string -> std::string` did not allocate in this harness run (small string; earlier static review expected stringstream allocation, so this is not confirmed as allocating in all builds).
+- Clean OOM behavior confirmed on the same matrix: DOM `parse`, `parse_unpadded`, and reallocating parse return `MEMALLOC` for failures at allocations 1..7 and recover to SUCCESS after; custom failing allocator returns MEMALLOC with live allocations 0, then a later successful parse works with live=3 and no leaks; On-Demand `iterate` and `allocate` return MEMALLOC cleanly and recover; `to_string`/`minify`/`prettify` are not noexcept and throw `bad_alloc` (caught by the harness).
+- On-Demand `get_string(string_type&)` terminating on `bad_alloc` is documented in `document.h:243-249` ("This method is noexcept: if assigning to the receiver throws (e.g., std::bad_alloc), the program ends with std::terminate"); not reported as a new bug.
+- Suggested fix for DOMAPI-2: avoid allocation on common `at_pointer`/`at_path` paths or catch `std::bad_alloc` and return MEMALLOC; drop noexcept where appropriate.
+
+#### Wave-4 scratch patch build status
+- fix-num-str: patched scratch library built successfully (`/tmp/build-fix-num-str/libsimdjson.a`, build log EXIT=0 at 16:06). The differential harness failed to compile because it was invoked with `-std=c++17` while using `simdjson::from`/concepts (`direct_parse.h` concepts require C++20) and used a non-existent `field::get_string`; wave 5 is fixing and running it.
+- fix-dom-od: patch remains unbuilt/unverified (PCH build interrupted); wave 5 is completing the build and runtime validation.
+- perf: H1 patch completed in `/tmp/audit-m3/perf-variant-h1` and the Release variant library built successfully at 16:20 (`/tmp/build-audit-perf-h1/libsimdjson.a`); benchmark relink and driver run deferred to wave 5 because the build finished after the investigation cutoff.
+- fuzz-num-strings and stress agents executed 0 cases (setup/API inspection consumed the window under host load); wave 5 runs compact harnesses. verify-p2 re-confirmed all items statically with exact line numbers; no new findings.
+
+## Wave 5
+
+In progress (16:33-17:15 UTC): execute H1 benchmark measurements, finish build/runtime validation of both scratch fix patches, run the numbers/strings ASan differential harness and parser stress/corpus, complete runtime verification of the P2/P3 list, and finish exceptions-off/C++11 checks. Results will be appended to this report.
