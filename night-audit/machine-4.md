@@ -787,3 +787,117 @@ E3 (header guards/include cycles), E4 (streaming runtime), E6 (builder/reflectio
 
 - **E3 (header guards/cycles/subheaders):** no new confirmed findings. Header-guard sweep over all 241 headers under `include/`: every traditional header has matching `#ifndef`/`#define`, no duplicate guard names, balanced preprocessor nesting; only missing guard is `compile_time_json-inl.h` (already M4-W4-12). `generic/**` use the intentional two-level guard (`SIMDJSON_CONDITIONAL_INCLUDE`), `*/begin.h`/`end.h` are fragments by design. Include-cycle graph: 4 cycles found, all benign/false positives (`include/simdjson.h` comment example; `base.h<->error.h` compiles standalone; `dom/element-inl.h<->object-inl.h` and `dom/document_stream-inl.h<->parser-inl.h` are guarded). Standalone C++11/C++17 sweep of 115 subheaders ran (results in `/tmp/sweep_results.txt` on host, not triaged before hard stop); preliminary probes show generic headers require kernel implementation definitions (expected fragment behavior). Exceptions-off probe and spine comparison not completed.
 - **E4 (streaming candidates):** no new confirmed findings beyond M4-W4-17 (D4 runtime-confirmed comma_delimited `raw_json_token()` including the dropped root comma; E4 static analysis extends the same concern to `json_sequence` RS separator: input `"\x1e1\x1e2"` -> `raw_json_token()`/`raw_json()` would span `"1\x1e"`). E4 built `/tmp/e4/simdjson.o` and `/tmp/e4/simdjson_asan.o` (ASan/UBSan + `SIMDJSON_DEVELOPMENT_CHECKS=1`) but did not run harnesses before hard stop. Static: `iterator::source()` scalar branch likely safe (stage-1 sentinels at `structural_indexes[n]`/`[n+1]`, root scalar index `< n`; caveat `end_batch_before_invalid_tail` rewriting `[n]` after cut not fully traced; `next()` at `:294-298` reads `structural_indexes[cur]` before `cur >= n` check); `source()`/`truncated_bytes()` under CAPACITY, multi-stream interleaving, `parser::threaded` toggling, `abandon()`/`rewind()`, dev-check string tracking inspected with no confirmed bug. Remaining: run harnesses (source differential with nonzero padding across batch boundaries; raw_json_token/raw_json on comma_delimited/json_sequence arrays; truncated_bytes CAPACITY; multi-stream/threaded; verify `[n]` sentinel after cut).
+
+---
+
+# Machine 4 - Night audit report - wave 6
+
+Wave 6 window: 16:41-17:21 UTC, 2026-12-31. Baseline: upstream `origin/master` `7ed5fb4` (all findings verified there). Static audit plus compile/runtime probes in extracted origin/master trees; no repo changes, no CMake builds.
+
+Agents (7 disjoint slices):
+
+1. Apply and validate minimal fix patches in /tmp scratch
+2. Re-run doc snippet compile with clean prelude; static doc claims
+3. Benchmark remainder
+4. Runtime verification of wave-5 fuzz findings
+5. Internal headers line-by-line audit
+6. Machine 4 test-suite audit
+7. Reflection/compile_time/C++11 builder verification
+
+## Findings
+
+### M4-W6-01: Compile-time pointer treats `"/"` as root instead of the empty-key token (P2, bug/contract mismatch)
+- **Location:** `include/simdjson/generic/ondemand/compile_time_accessors.h:489` (`count_tokens`), `:506` (`get_token`), `:598-604` (`access`); docs `doc/compile_time_accessors.md:194-196`; test `tests/ondemand/compile_time_json_pointer_tests.cpp:227-241`.
+- **Evidence:** `count_tokens()` returns 0 for `pointer_str == "/"` at line 489, and `access()` early-returns the root value for `pointer_view == "/"` at lines 598-604. Per RFC 6901, `""` is the root and `"/"` is a single reference token of length zero (object member `""`). Runtime `document::at_pointer("")` returns root (`document-inl.h:564-566`), while `object::at_pointer("/")` strips the slash and looks up key `""`; `array::at_pointer("/")` calls `parse_json_pointer_array_index` on an empty token and errors (`object-inl.h:307-315`, `array-inl.h:153-165`). Docs explicitly document `"/"` as root, contradicting RFC 6901 and runtime behavior. `get_token` line 506 also reads `pointer_str[0]` unsafely for empty input (unreached today because `count_tokens("") == 0`).
+- **Suggested fix:** treat only `""` as root; make `count_tokens("/") == 1`, `get_token` return the empty token, reject empty-key token in struct validation (C++ members cannot be named `""`) or let runtime return `NO_SUCH_FIELD`; update docs/tests.
+- **Confidence:** high.
+
+### M4-W6-02: Compile-time pointer numeric tokens always mean array index, never object key (P3, bug/contract mismatch)
+- **Location:** `include/simdjson/generic/ondemand/compile_time_accessors.h:545-549`, `:579-585`, `:641-642`.
+- **Evidence:** `access_impl` checks `is_numeric(token)` and unconditionally calls `current.get_array().at(index)` (`:579-581`); `validate_pointer` requires `is_array_like_reflected(current_type)` (`:545-549`). Runtime `object::at_pointer("/0")` looks up object key `"0"`. With untyped `at_pointer_compiled<"/0">(doc)` on `{"0":"x"}`, compile-time code returns `INCORRECT_TYPE`; runtime `doc.at_pointer("/0")` returns `"x"`.
+- **Suggested fix:** for the untyped path, mirror runtime dispatch by current JSON type (object -> `find_field`, array -> `at`); for typed validation, reject numeric token on non-array.
+- **Confidence:** high (static).
+
+### M4-W6-03: `path_accessor` validation accepts malformed JSONPath syntax silently (P2, bug/validation bypass)
+- **Location:** `include/simdjson/generic/ondemand/compile_time_accessors.h:258-285` (`parse_bracket`), `:324-413` (`validate_path`), `:134-204` (`get_final_type`), `:207-244` (`access_impl`).
+- **Evidence:** bracket index branch never checks for digits or closing `]`: `validate_path` lines 388-393 skip digits (possibly none) and optionally skip `]`; `get_final_type` lines 189-196 do the same; `parse_bracket` lines 274-284 starts `index = 0` and consumes zero digits for `.emails[abc]` or `.emails[]`. Unknown characters are skipped by `else { ++i; }` in `validate_path` lines 407-409, `get_final_type` lines 198-200, and `access_impl` lines 241-243. Thus `at_path_compiled<User, "garbage.name">`, `"$.name???"`, `".name,"` pass `static_assert(validate_path())` and silently navigate (or return root/null) instead of failing compilation; `skip_root` (lines 78-83) only handles `$` at position 0 and does not reject `$` elsewhere.
+- **Suggested fix:** make validation a strict parser: accept only `.identifier`, `["..."]`, `[digits]` with required closing bracket and at least one digit; reject any other character.
+- **Confidence:** high (static).
+
+### M4-W6-04: Duplicate alias (or alias equal to member key) breaks `extract_into`/`extract_from` only (P3, bug/inconsistent rejection)
+- **Location:** `include/simdjson/annotations.h:324-335` (`json_key_names` no dedup), `:402-410` (`append_extractable_names`), `:414-427` (`requested_json_keys_match_members`); callers `include/simdjson/generic/ondemand/object-inl.h:483`, `document-inl.h:636`, `include/simdjson/generic/builder/json_builder.h:997`; contrast `include/simdjson/generic/ondemand/std_deserialize.h:538-546`.
+- **Evidence:** `accepted_keys_of` in `std_deserialize.h:538-546` deduplicates identical keys within a member, so `get<T>()` accepts `int x [[= alias<"x">]]` or `alias<"a","a">`. But `json_key_names` returns `[key, aliases...]` verbatim; `append_extractable_names` appends each; `requested_json_keys_match_members` counts `matches != 1` at line 424. For `alias<"x">` on member `x`, requesting `"x"` yields `matches == 2` -> `static_assert` fails in `object::extract_into`, `document::extract_into`, and `string_builder::extract_from`, although exactly one member matches. Duplicate keys across different members are correctly caught by `accepted_keys_are_distinct` (`std_deserialize.h:596-608`, `:1023`).
+- **Suggested fix:** deduplicate `json_key_names` output (or count distinct member matches) so one member with repeated alias counts once.
+- **Confidence:** medium-high (static; no C++26 compiler).
+
+### M4-W6-05: `rename_all` on underscore-only member yields empty JSON key (P3, edge-case bug/questionable contract)
+- **Location:** `include/simdjson/annotations.h:255-276` (`split_identifier`), `:278-302` (`apply_case_style`), `:307-320` (`json_key_name`).
+- **Evidence:** `split_identifier` skips every `'_'` (`:260-263`); for identifier `_` or `__`, `words` is empty and `apply_case_style` returns `""` for word-based styles (`snake_case`, `camel_case`, `kebab_case`, etc.), while `lowercase`/`uppercase` return the raw identifier unchanged (`:280-285`), so behavior is style-dependent. Result is JSON key `""`. Two such members both map to `""` and are caught by `accepted_keys_are_distinct` (compile error), so not a silent collision; empty key forces key-selector fallback (`keys_fit_selector` requires non-empty keys, `std_deserialize.h:702-714`).
+- **Suggested fix:** preserve a nonempty fallback (e.g. return original identifier or underscore) when word splitting produces no words.
+- **Confidence:** medium.
+
+### M4-W6-06: `doc.extract_into` example contradicts the API: `extract_into` exists only on `ondemand::object` (P2, doc/API example)
+- **Location:** `doc/basics.md:1652` (fenced block opening; offending snippet line ~1670), prose section starting ~1640.
+- **Evidence:** prose says `extract_into` is "supported by both `object` and `document` instances", and snippet calls `doc.extract_into<"make","model">(car);` where `doc` is `ondemand::document`. Clean `g++ -std=c++17 -fsyntax-only` fails: `error: 'class simdjson::fallback::ondemand::document' has no member named 'extract_into'`. Static grep on origin/master finds `extract_into` only in `include/simdjson/generic/ondemand/object.h` and `object-inl.h` (plus annotation comments), never in `document` headers.
+- **Suggested fix:** either add `document::extract_into` forwarder if documented API is intended, or change prose/snippet to use `doc.get_object().extract_into<...>(...)` / state only `object` supports it.
+- **Confidence:** high.
+
+### M4-W6-07: Custom `get<T>` specialization examples in `doc/basics.md` no longer compile (P2, stale documented customization API)
+- **Location:** `doc/basics.md:1122` (offending line ~1124), `:1210` (~1225), `:1240` (~1291).
+- **Evidence:** blocks define explicit specializations `template <> simdjson_inline simdjson_result<Car> simdjson::ondemand::value::get() noexcept` and call `val.get<Car>()` / `document::get<Car>()`. Clean compile errors: `template-id 'get<>' for 'simdjson::fallback::ondemand::value::get()' does not match any template declaration`; `no matching function for call to 'simdjson::simdjson_result<...ondemand::value>::get<Car>()'`; `template-id 'get<>' for '...ondemand::document::get()' does not match any template declaration`. Complete definition-level snippets, not console fragments.
+- **Suggested fix:** update examples to current customization mechanism (`tag_invoke`, or whatever `get<T>()` registration origin/master supports), or restore the primary template declaration these examples specialize.
+- **Confidence:** medium-high (compile evidence exact; did not finish checking whether a feature macro/C++ standard gate explains the absent template).
+
+### M4-W6-08: `doc/builder.md` snippet uses `simdjson::extract_from` / `simdjson::to_fractured_json_string` unqualified by builder namespace (P3, doc namespace error)
+- **Location:** `doc/builder.md:372` (offending line ~382), `:455` (offending line ~463).
+- **Evidence:** clean compile errors: `'extract_from' is not a member of 'simdjson'` for `simdjson::extract_from<"year","price">(car);`; `'to_fractured_json_string' is not a member of 'simdjson'; did you mean 'fractured_json_string'?` for `simdjson::to_fractured_json_string(data, opts);`. Headers exist at `include/simdjson/generic/builder/json_builder.h` and `fractured_json_builder.h`; definitions are in builder headers, not `simdjson::` top level. Namespace fix likely `simdjson::builder::...` (namespace body not printed before hard stop).
+- **Suggested fix:** qualify with `simdjson::builder::` (or verify intended public alias).
+- **Confidence:** medium (compile failure high; exact namespace fix left to verify).
+
+### M4-W6-09: Reference/warmup error paths missing `return` after `SkipWithError` (P3, benchmark error handling)
+- **Location:** `benchmark/json_benchmark/run_json_benchmark.h:35`, `:37`, `:43`.
+- **Evidence:** line 35 `if (!reference.before_run(state)) { state.SkipWithError("reference before_run failed"); };` falls through to `reference.run(state)`/`after_run` and line 38 `bench.diff(state, reference)` runs with a reference that never ran (compare line 36/49 which `return`). Line 37 `if (!reference.after_run(state)) { state.SkipWithError("reference before_run failed"); };` (wrong message: says `before_run` for `after_run` failure) falls through to `bench.diff`. Line 43 `if (!bench.before_run(state)) { state.SkipWithError("before_run failed"); };` still calls `collector.start()`, `bench.run(state)`, `SetIterationTime`, `bench.after_run`, records an event; loop continues despite the error. Failed warmup/reference/`before_run` still times invalid runs and populates `events`, possibly with empty events (`iterations()==0`) giving inf/nan divisions at lines 54-56/85-86.
+- **Suggested fix:** add `return;` inside each of the three `if` blocks; fix line 37 message to `"reference after_run failed"`.
+- **Confidence:** high.
+
+### M4-W6-10: `before_run` calls base `after_run` in both JSON benchmark runners (P3, correctness/copy-paste; currently latent)
+- **Location:** `benchmark/json_benchmark/file_runner.h:26`, `benchmark/json_benchmark/string_runner.h:15`.
+- **Evidence:** both read `if (!runner_base<I>::after_run(state)) { return false; };` inside `before_run()`. `runner_base` declares both at `runner_base.h:23` and `:26`. Because the call is qualified and non-virtual, any future meaningful base `before_run` logic would be skipped, and `after_run` is invoked twice per iteration (once here, once by `run_json_benchmark` at line 49); `after_run` runs before the iteration rather than after it.
+- **Suggested fix:** change to `runner_base<I>::before_run(state)` in both files.
+- **Confidence:** high that code is wrong; low current runtime impact.
+
+### M4-W6-11: `TARGET_BYTES` dataset actually exceeds 128 MB for small payloads (P3/perf, wrong dataset size)
+- **Location:** `benchmark/bench_stream_formats.cpp:49` (with `make_document` at `:33-37`).
+- **Evidence:** `count = TARGET_BYTES / (payload_size + 48)`, but `make_document` emits `{"id":<id>,"name":"aaaaaaaa","payload":"<payload>","flag":true}` = `50 + digits(id) + payload_size` bytes. For small (`payload_size=16`, ids up to ~6-7 digits, ~73 bytes/doc vs 64 assumed), the dataset is ~146 MB instead of declared 128 MB; large case ~128.3 MB (4153 vs 4144). `out.reserve(count * (payload_size + 64))` uses yet another size. This skews reported bytes/throughput between small/large cases and under-estimates actual length.
+- **Suggested fix:** compute exact per-document length (or build documents once and use `out.size()`/actual count) instead of `+48`.
+- **Confidence:** high on arithmetic; benchmark sizing only.
+
+## Verification/notes (F7, F2, F3)
+
+- **C++26 static verdicts (F7):**
+  - M4-W2-01 compile-time pointer unescape: CONFIRMED with nuance (raw token used at `:543/:584/:647`; `unescape_token` never called; invalid `~2` also not rejected; validated struct identifiers cannot contain `/`/`~`, so main observable failures are untyped overload and `~`/`/` JSON keys).
+  - M4-W2-02 root pointer `""` empty indexing: CONFIRMED as standard UB (out-of-bounds `operator[]` at `compile_time_accessors.h:536` and `:633`), CORRECTED on compile-failure claim: plain libstdc++ `fixed_string<1>` holds an in-bounds `'\0'` (`constevalutil.h:58-71`), so unchecked libstdc++ likely compiles; fails under hardened libstdc++ (`_GLIBCXX_ASSERTIONS`), libc++ hardening, or MSVC checked STL. No test exercises T-validated overload with `Pointer=""` (`compile_time_json_pointer_tests.cpp:234` uses untyped overload).
+  - M4-W2-03 compile_time_json malformed JSON: CONFIRMED all three paths (missing comma arrays `:670-674` + loop `:580` (objects reject at `:877-878`); trailing commas arrays `:671-674/:580/:677` and objects `:874-876/:738/:882`; leading zeros `:152-158/:201-202/:215-216`, both object `:844` and array `:653`).
+  - M4-W2-04 missing includes: confirmed variant use `:144/:652/:843` without `<variant>` (already reported).
+  - M4-W4-16 embedded-NUL key truncation: PARTIALLY VERIFIED and extended: `json_key_name` preserves length (`annotations.h:91-92,307-320`), but `get_json_key_name()` drops size at `:449-452`, builder uses `const char*` (`json_builder.h:327,341`), and `requested_key_result` (`annotations.h:352-364`) plus `accepted_keys_of` (`std_deserialize.h:538-546`) also convert via `const char*`, truncating at embedded NUL.
+  - M4-W4-12 missing include guard: CONFIRMED exact line (`compile_time_json-inl.h:10` no `#define`, closing `:916-917`); duplicate inclusion re-expands file and redefines `simdjson_consteval_error` macro `:27-30`.
+  - Flatten cycles (`annotations.h:378-410`): no reachable cycle bug found (rvalue/flatten reference rejected; by-value recursive structs impossible; pointer/without-flatten terminate).
+  - Low-confidence observation: `compile_time_json` object keys do not check embedded NUL (`compile_time_json-inl.h:743-745`) while string values do (`:606-611,785-790`); key `"a\u0000b"` carries NUL into `data_member_options.name`.
+- **Doc snippet compile (F2):** 369 fenced blocks extracted, 307 cpp/c++; re-ran all 307 sequentially with clean prelude (`using namespace simdjson; using namespace std;`): 47 pass, 260 fail. Most failures are fragments at namespace scope/missing surrounding definitions/omitted includes/C++20-26 features compiled as C++17 (e.g. `std::u8string` `basics.md:460`, ranges `basics.md:2397,2428`, `simdjson::from` `basics.md:2011-2040`, compile_time `_json`/literals/`#embed`, `fixed_string`). Genuine high-signal errors: M4-W6-06/07/08. Known prior: builder `<simdjson>`, `basics.md:242 get_parser`, iterate_many semicolon, performance fragments. Candidates not confirmed: `doc/builder.md:251` (`sb << c` no match for `operator<<`), `doc/dom.md:730` (`use of 'error' before deduction of 'auto'`, overlaps M4-W2-17). Behavioral claims verified: `comma_delimited_array` stripping/error conditions match `doc/iterate_many.md` (`generic/ondemand/parser-inl.h:517-535`, `dom/parser-inl.h:234-252`); `slice_at` semantics match (`padded_string_view-inl.h:233-273`); `newline_delimited` enum description matches `base.h:71`. Not completed: `truncated_bytes()` conditions, newline-delimited skip path, comma-delimited batch behavior/current_index offsets, `doc/ondemand_design.md`, README claims, `doc/sjmin.md` stdin message.
+- **Benchmark notes (F3):** `bench_small_documents.cpp` unresolved lead resolved NOT a bug: root On-Demand getters pass `check_trailing = true` (`get_root_bool(true)` at `value_iterator-inl.h:961-975`; `get_root_double` -> `parse_double` rejects non-structural/whitespace terminator `numberparsing.h` ~1352); `"truex"` -> `INCORRECT_TYPE`, `"1.2.3"` -> `NUMBER_ERROR`, `{"a":1` errors via `count_fields`. `benchmark/json_benchmark/runner_base.h`, `point.h`, `constants.h`; `benchmark/CMakeLists.txt` (static_reflect only when enabled + CPM, competitor targets guarded, C++20 feature guard for 3 benchmarks) no new findings; `bench_stream_formats.cpp` beyond `bench_sliced` race-free (distinct `sums[t]`, atomic relaxed `next`, join before reduce), spaced benches verify `count == dataset.count`. Remaining: line-by-line `bench_dom_api.cpp`, `bench_parse_call.cpp`, `bench_builder_arrays.cpp`, `bench_from.cpp`, `bench_number_accessors.cpp`, `bench_number_serialization.cpp`, `bench_object_revert_position.cpp`, `bench_ondemand.cpp`, `bench_vector_deserialize.cpp`, `bench_array_iteration.cpp`, `bench_ondemand_walk.cpp`, `benchfeatures.cpp`, `benchmark/static_reflect/*`, remaining `json_benchmark` semantics.
+
+## Status
+Wave 6 returned reports from F2, F3, F7 at publication; F1, F4, F5, F6 will be appended as late additions when they arrive.
+
+## Runtime verification of wave-5 fuzz findings (agent F4)
+
+- **M4-W5-01:** reproduced; additionally `append(float)`/`append(double)` fail in C++11/C++14 via the same `std::make_unsigned<T>` instantiation (`json_string_builder-inl.h:208`), broadening the finding to bool/float/double.
+- **M4-W5-02:** reproduced; correction: actual `int-array` seed is 8 bytes (`02 07 C8 07 64 07 00 03`); instrumented harness decodes ops 2,8 and emits `[0]`, not `[200,100,0]`. The finding's 5-byte example and decode narrative are wrong; the 2-byte consumption root cause and misalignment conclusion stand.
+- **M4-W5-03:** reproduced; options consume 20 bytes vs generator's 15; USERS lane B document becomes `":1,"name"...`.
+- **M4-W5-04:** reproduced; string that exactly consumes remaining input returns empty and invalidates `FuzzData`.
+- **M4-W5-05:** contract violation confirmed, but ASan exact-`Size` probe on haswell/westmere/fallback showed no OOB write and `n=0` null `dst` is safe; lower severity to latent/P3. Also `minify.h` contradicts `implementation.h` on padding requirement.
+- **M4-W5-06:** reproduced; `SIMDJSON_ENABLE_NAN_INF=0`, NaN/+-inf append emits `"null"`, reparse succeeds; quarantine comment false.
+- **M4-W5-07:** `/dev/shm` writable on this host; action 5 runs and leaves `/dev/shm/fuzz_padded.tmp` (7 bytes, no cleanup); portability false-abort not reproducible here but static path/race confirmed.
+
+## Status
+Wave 6 returned reports from F2, F3, F4, F7 at publication; F1, F5, F6 will be appended as late additions when they arrive.
