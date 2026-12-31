@@ -416,3 +416,132 @@ Machine 2 wave 3, agent C.
   agents stalled and were stopped twice.
 - Runtime differential for icelake UTF-8 checker is not possible on this host; static proof is
   recorded in wave 2 and available-backend differential was run in the coordinator probe.
+
+---
+
+# Machine 2 - Night audit report - wave 4
+
+Machine 2: Stage 1 and SIMD kernels. Wave 4 window: 16:00-17:05 UTC, 2026-12-31.
+Baseline: upstream `origin/master` at `7ed5fb4`. Execution-focused wave: performance matrix,
+ASan/UBSan streaming differential, focused probes and wave-3 finding verification. No repository
+files were modified. Several agents hit their cutoffs before writing or running their harnesses;
+what was executed by the coordinator is recorded below, and unexecuted items stay listed as not
+cleared.
+
+## Findings
+
+### M2-W4-01: LASX `simd8<bool>::to_bitmask` signed-shift UB is reachable through public string parsing (P2, UB)
+
+Machine 2 wave 4, agent 7; updates the internal-only note in wave 1 issue #6.
+
+- **Location:** `include/simdjson/lasx/simd.h:75-78`,
+  called from `include/simdjson/lasx/stringparsing_defs.h:37-45` (`copy_and_find`).
+- **Root cause:** `to_bitmask` returns
+  `(__lasx_xvpickve2gr_w(mask, 4) << 16) | (__lasx_xvpickve2gr_w(mask, 0))`. The intrinsic
+  returns a signed `int`, so when any byte in offsets 16..31 has its high bit set, element 4 is
+  `0x8000..0xFFFF` and the left shift overflows signed `int` (UB under C++ and UBSan).
+- **Public reachability:** `backslash_and_quote::copy_and_find` calls
+  `(v == '\\').to_bitmask()` and `(v == '"').to_bitmask()` on every 32-byte string chunk while
+  parsing any JSON string. A backslash or quote in byte offset 16..31 of a chunk triggers the
+  signed overflow. This is normal input, not an internal misuse.
+- **Suggested fix:** cast each extracted word to `uint32_t` before shifting:
+  `(uint32_t(__lasx_xvpickve2gr_w(mask, 4)) << 16) | uint32_t(__lasx_xvpickve2gr_w(mask, 0))`.
+- **Confidence:** high on UB and reachability; no LoongArch hardware/QEMU available to run UBSan.
+
+### M2-W4-02: RVV VLEN=1024 CI workflow exercises fallback, not RVV-VLS (P3, CI coverage observation)
+
+Machine 2 wave 4, agent 6; also noted by wave-3 agent F.
+
+- **Location:** `.github/workflows/rvv-1024-clang-18.yml:28,34`,
+  `include/simdjson/portability.h:56-59`.
+- **Evidence:** the workflow compiles with
+  `--target=riscv64-linux-gnu -march=rv64gcv_zvbb` without `-mrvv-vector-bits=zvl`, so Clang 18
+  leaves `__riscv_v_fixed_vlen` undefined. `SIMDJSON_IS_RVV_VLS` is therefore not defined and the
+  `[128,512]` gate selects fallback; the job runs QEMU with `vlen=1024` but never exercises the
+  rvv_vls kernel. Other rvv workflows carry `-mrvv-vector-bits=zvl` and a separate fallback job.
+  This is a coverage/naming gap, not a library runtime bug; the gate comment says fixed-size
+  types are only supported up to 512.
+- **Suggested action:** either document the job as a fallback/VLEN=1024 portability test, or add
+  an explicit fixed-VLEN test configuration if the toolchain supports it; do not claim RVV-VLS
+  coverage for VLEN=1024.
+
+## Executed results
+
+### Stage-1 performance matrix (wave-4 agent 1; shared 4-vCPU host, `nice -n 19`, median of 3 reps)
+
+117 cells measured with `/tmp/audit-m2/simdjson_o3.o` and the wave-3 harness. Selected median MB/s
+(haswell / westmere / fallback):
+
+| API | twitter | citm_catalog | recipe_book | non_ascii_utf8 | pure_ascii | comments.jsonc |
+|---|---:|---:|---:|---:|---:|---:|
+| parse | 1006 / 1038 / 508 | 1032 / 1232 / 654 | 832 / 1240 / 554 | 1393 / 1170 / 389 | 404 / 456 / 321 | n/a |
+| validate_utf8 | 6549 / 10844 / 1862 | 10206 / 23427 / 7156 | 51722 / 20606 / 5352 | 7059 / 2729 / 501 | 21963 / 12865 / 7736 | 23010 / 19528 / 6035 |
+| minify | 3304 / 3064 / 557 | 3613 / 3160 / 500 | 3365 / 3620 / 557 | 4485 / 5404 / 1648 | 4480 / 5899 / 420 | 2299 / 2709 / 481 |
+| strip_comments | 1221 / 2299 / 528 | 1955 / 1413 / 526 | 3467 / 1676 / 473 | 3080 / 2617 / 835 | 3530 / 2208 / 425 | 880 / 546 / 402 |
+
+Caveats: shared VM noise produced >20% min/max spread in several cells; haswell vs westmere
+minify ordering is not trustworthy from this run. Fallback is 3-12x slower on minify, 2-10x on
+validate_utf8 and 1.5-10x on strip_comments. DOM parse is stage-2 dominated on tree/string-heavy
+inputs (e.g. pure_ascii minify 4480 MB/s vs parse 404 MB/s), so stage-2 work is the dominant DOM
+target; that belongs to Machine 3's domain and is only noted here.
+
+Stage-1 optimization opportunities (reasoned, not A/B measured):
+- **Comment stripper mask reuse** (`src/generic/stage1/json_comment_stripper.h:168-303`):
+  `strip_one` computes quote/slash/comma/closer/space masks, then `strip_block` reloads the block
+  and recomputes `eq('*')`, `eq('\n')`, `eq('\r')`, `comment_end` and `prefix_xor(m.quote)`, and
+  walks comments scalar-style. Comment-dense JSONC is 3-4x slower than comment-free input
+  (880 vs 3530 MB/s haswell). Passing the masks to `strip_block` and adding a fast path for one
+  contiguous comment range per block is expected to gain 20-40% on comment-dense input; unmeasured.
+- **Westmere non-ASCII UTF-8 throughput** (`src/generic/stage1/utf8_lookup4_algorithm.h:157-183`):
+  measured 2729 MB/s vs haswell 7059 MB/s on non_ascii_utf8, consistent with four sequential
+  16-byte chunk carries vs two 32-byte chunks. Combining two 16-byte chunks per carry is a
+  candidate, confidence low-medium; unmeasured.
+
+### Streaming/multi-document differential executed (coordinator, ASan/UBSan)
+
+The wave-4 agent-3 harness was fixed, compiled with `-fsanitize=address,undefined` and run for
+haswell, westmere and fallback over 68 batch sizes (1..64, 65, 128, 1024, 1000000) and all
+formats (whitespace/newline/json_sequence/comma_delimited/comma_delimited_array, unclosed strings,
+truncated UTF-8, RS sequences, negative cases). All three runs exited 0 with no ASan/UBSan output
+(6053 output lines each).
+- haswell and westmere outputs were identical except the implementation name.
+- fallback differed only on the already-known UTF-8 error-code cases (`w_trunc_utf8_end`,
+  `{"a":1} "abc\xC3`): SIMD yields a second document with `UTF8_ERROR`; fallback yields one
+  document and reports trailing truncated bytes with no error. This is the streaming manifestation
+  of `M2-W1-02`/`p1-09` fallback stage-1 UTF-8 validation gap, not a new root cause.
+- 136 harness mismatches per implementation were oracle bugs in the harness: scalar JSON-sequence
+  records without an LF delimiter (`1\x1e2\x1e3`) are not separable by RFC 7464; all three
+  implementations behaved identically (`NUMBER_ERROR`).
+- Focused public `parse_many(json_sequence)` probes on `\x1etrue\x1e"a"\n`,
+  `\x1e"a"\n\x1e"b"\n`, with and without LF, matched across haswell/westmere/fallback; the
+  internal stage1 `fallback_only` test case did not produce a public-API count divergence in
+  these probes.
+
+### Other verification results
+
+- **Minify exact-size buffers and docs**: exact `malloc(len)` input/output allocations are
+  ASan/UBSan clean on haswell/westmere/fallback for lengths 60..135; `minify.h:21-23` says
+  `len` while `implementation.h:116-119` says `len + SIMDJSON_PADDING`. Reported as `M2-W3-05`.
+- **`minify` `UNCLOSED_STRING` `dst_len`**: haswell/westmere `dst_len = 0`, fallback
+  `dst_len = 18` for `{"a":"unterminated`; reported as `M2-W3-04`.
+- **LASX/LSX completion** (agent 7): `src/lsx.cpp`, `src/lasx.cpp`, classifiers, compress extents,
+  lookup_16, wrappers and feature use checked; only new result is public reachability of the
+  LASX signed-shift UB (`M2-W4-01`). Remaining uncertainties: LASX `xvpermi_q` source/immediate
+  convention in `base8::prev<N>`/`compress`, LSX `vilvl_h` lane ordering, LSX `begin.h` lacking a
+  target-region guard; none confirmed without LoongArch tooling/QEMU.
+- **Dispatch confirmation** (agent 6): LoongArch HWCAP fallback missing (`M2-W3-01`), PPC64
+  `_M_PPC64` mismatch (`M2-W3-02`), PPC64 VSX/POWER8 mask (`M2-W3-03`), icelake over-requiring
+  AVX512CD/BMI2 (`M2-W3-06`) all confirmed; Clang 18 ppc64 targets always define `__PPC64__`, and
+  no compiler defining only `_M_PPC64` was found. RVV VLEN=1024 workflow coverage gap recorded as
+  `M2-W4-02`.
+
+## Not cleared
+
+- The planned wave-4 ASan boundary harness for `validate_utf8`/`strip_comments` (agent 2) was not
+  executed by the agent; only the coordinator's exact-size minify and streaming runs plus the
+  earlier wave-2 UTF-8 probe cover part of it.
+- Random differential fuzz campaign (agent 5) was not executed.
+- Full per-architecture dispatch preprocessor matrix (agent 4) was not executed; the
+  `M2-W1-01` fix was verified by the coordinator's preprocessor run (wave 3).
+- LSX/LASX QEMU/ISA verification and remaining `base8::prev<N>`/`vilvl_h` lane-order questions
+  remain open.
