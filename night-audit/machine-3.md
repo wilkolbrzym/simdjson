@@ -1,0 +1,148 @@
+# Machine 3 - Night audit report
+
+Machine 3: parsing frontends and data formats (DOM, On-Demand, numbers, strings/UTF-8).
+Baseline: upstream `origin/master` at `7ed5fb4` (clean checkout). All line numbers below refer to that commit.
+Repository for posts: fork `wilkolbrzym/simdjson` only. No changes were made to source files.
+
+Method: 7 parallel agents per wave, each with a disjoint file slice. Static review plus minimal repro programs compiled against a Debug build of `7ed5fb4` with `SIMDJSON_DEVELOPMENT_CHECKS=ON` (`libsimdjson.a`). The local `reflection-inheritance-core` branch (50366c5) was discarded as the audit base mid-wave because upstream `origin/master` had moved to `7ed5fb4`; branch-only reflection changes are outside the Machine 3 slice.
+
+Severity: P1 = critical memory-safety or spec violation, P2 = high/real bug, P3 = low severity or hardening, perf = optimization opportunity.
+
+## Wave 1 (13:23-14:05 UTC, report updated 14:27 UTC)
+
+7 agents covered: DOM stage2/parser, DOM API, On-Demand core, On-Demand containers, fast_float, numbers, strings/UTF-8.
+
+### Summary table
+
+| ID | Severity | Area | Title | Status |
+|---|---|---|---|---|
+| M3-W1-ODCORE-1 | P2 (candidate) | On-Demand core | Null parser deref in value::visit / for_each_at_path_segments after abandon | static, wave-2 verification |
+| M3-W1-DOMSTAGE2-1 | P3 | DOM stage2 / dump | dump_raw_tape returns false for valid documents | runtime-confirmed |
+| M3-W1-DOMAPI-1 | P3 | DOM / pointer | is_pointer_well_formed validates only first ~ escape | reproduced |
+| M3-W1-DOMAPI-2 | P3 | DOM / noexcept | noexcept DOM functions allocate and can terminate on OOM | static |
+| M3-W1-DOMAPI-3 | P3 | DOM / ostream | escape_json_string leaks stream fill('0') | static |
+| M3-W1-DOMAPI-4 | P3 | DOM / comparison | element and forward-iterator equality ignore document pointer | static |
+| M3-W1-ODCONT-1 | P3 | On-Demand containers | ranges from result overloads leave dangling parent pointer | static + repro |
+| M3-W1-ODCONT-2 | P3 | On-Demand containers | array::raw_json lacks locked guard present on object::raw_json | static |
+| M3-W1-ODCORE-2 | P3 | On-Demand core | iterate_raw fresh parser + empty input leaves null string_buf | static |
+| M3-W1-ODCORE-3 | P3 | On-Demand core | to_json_string / operator<< silently consume element | static |
+| M3-W1-NUM-1 | P3 | numbers / direct_parse | dead leading-zero check in int64/uint64 token parsers | static, latent |
+| M3-W1-NUM-2 | P3 | numbers | 19-digit exponent path relies on implementation-defined unsigned-to-int64 conversion | static |
+| M3-W1-STR-1 | P3 | strings | parse_string_tail comment/invariant weaker than actual guard | static |
+| M3-W1-STR-2 | P3 | strings | decode_nearby_escapes relies on stage-1 closing-quote invariant | static, not reachable via public API |
+| M3-W1-DOMSTAGE2-P1 | perf-med | DOM stage2 | increment_count reloads open_containers pointer and does memory RMW per value | unmeasured |
+| M3-W1-DOMSTAGE2-P2 | perf-med | DOM stage2 | visit_root_number always copies/memsets padded single-number documents | unmeasured |
+| M3-W1-DOMSTAGE2-P3 | perf-low | DOM stage2 | parse_number_near_end copies iterator and rebuilds builder | unmeasured |
+| M3-W1-ODCONT-P1 | perf-low | On-Demand containers | object::for_each splits key/colon reads instead of fused field_key_and_colon | unmeasured |
+| M3-W1-NUM-P1 | perf-low | numbers | direct parse_double/parse_float send zero mantissa with out-of-table exponent to fallback | unmeasured |
+| M3-W1-NUM-P2 | perf-low | numbers | parse_fraction_digits re-reads 8 bytes after SWAR decode | unmeasured |
+| M3-W1-STR-P1 | perf-med | strings | decode_nearby_escapes instantiated in all kernels under C++11 SIMDJSON_IF_CONSTEXPR | unmeasured |
+| M3-W1-STR-P2 | perf-med | strings | parse_string_safe lacks adjacent-\u loop present in parse_string | unmeasured |
+| M3-W1-STR-P3 | perf-low | strings | escape_json_char always memcpy's 6 bytes for 2-byte escapes | unmeasured |
+| M3-W1-FF-P1 | perf-low | fast_float | clang runtime format-bit tests on slow path; find_end_of_number pre-scan | unmeasured |
+
+fast_float 9.0.2 audit (agent fastfloat): no new actionable finding. Previously known issues present in the older local tree (exponent truncation, signed-char is_space) are fixed at master by commit ba6c24f. Two low-impact perf notes are recorded above.
+
+### Findings
+
+#### M3-W1-ODCORE-1 (P2 candidate, verification pending): null `parser` dereference after iterator abandonment
+- Location: `include/simdjson/generic/ondemand/value-inl.h:332-347` (`value::visit`), `:490` (`value::for_each_at_path_segments`); dereference sites `include/simdjson/generic/ondemand/json_iterator-inl.h:662` (`visit_container`: `parser->max_depth()`) and `value-inl.h:490`.
+- Root cause: `json_iterator::abandon()` sets `parser = nullptr` (`json_iterator-inl.h:891-894`). `document::validate()/visit()/at_pointer()` guard through `iter.rewind()`, which returns `dead_error()` when `!is_alive()`. `value::visit()` and `value::for_each_at_path_segments()` check only `iter.is_at_start()` / depth, then dereference `parser` through `json_iter()`. A value obtained before a fatal parse error that abandons the document stays usable by type and can null-deref.
+- Evidence: code inspection only in wave 1; a concrete public-API repro is being built in wave 2.
+- Suggested fix: return `json_iter.dead_error()` when `!json_iter().is_alive()` (or `parser == nullptr`) in both entry points before touching `parser`.
+
+#### M3-W1-DOMSTAGE2-1 (P3, runtime-confirmed): `document::dump_raw_tape()` returns false for valid documents
+- Location: `include/simdjson/dom/document-inl.h:75-83,160-174` (reader) vs `src/generic/stage2/tape_builder.h:194-199` (writer).
+- Root cause: `visit_document_end()` appends a ROOT sentinel at tape index N, then writes `tape[0] = (N + 1) | ROOT`. `dump_raw_tape` sets `how_many = N + 1`, loops `tape_idx < how_many` and visits index N, whose type is `'r'`; `case 'r'` returns false. For `[1,2,3]` the writer stores how_many 10 with sentinel at index 9.
+- Evidence: consumer repro compiled and run against master Debug lib: `el.dump_raw_tape(std::cout)` prints entries through index 8 (`]`) and then `9 :` with no newline and returns `dump_ok=0`; `parser.dump_raw_tape` also returns false for a valid parse.
+- Suggested fix: make the loop stop before the trailing ROOT sentinel (`tape_idx < how_many - 1`, then print `tape[how_many - 1]`) or have the writer store the sentinel index consistently; add a unit test.
+
+#### M3-W1-DOMAPI-1 (P3, reproduced): `is_pointer_well_formed()` only validates the first `~` escape
+- Location: `include/simdjson/dom/element-inl.h:505-520` (call site `:531`).
+- Root cause: the helper finds only the first `~` with `json_pointer.find('~')`, validates one escape, and returns true without scanning further. `element::at_pointer` on a scalar uses it to choose between `NO_SUCH_FIELD` and `INVALID_JSON_POINTER`. Object/array at_pointer scan segments themselves, so only primitive starting nodes show the wrong code.
+- Evidence: `/tmp/audit-m3/wave1/dom-api-repro.cpp` against master: `42` with `"/~0~"` returns 20 (`NO_SUCH_FIELD`) while `"/foo~"` and `"/~2"` return 22 (`INVALID_JSON_POINTER`); object `{"a":1}` with `"/a~"` correctly returns 22.
+- Suggested fix: scan all escapes in one loop (reject trailing `~` and any `~` not followed by `0`/`1`), matching object/array pointer validation. Note: pointer semantics are also in Machine 4's area.
+
+#### M3-W1-DOMAPI-2 (P3): `noexcept` DOM functions allocate and can terminate on allocation failure
+- Locations: `include/simdjson/dom/object-inl.h:105-149` (`object::at_pointer` noexcept, constructs `std::string unescaped(key)` at line 123); `include/simdjson/dom/element-inl.h:543-573` (`at_path`/`at` noexcept, string and vector allocation); `include/simdjson/dom/element-inl.h:234-281` (`at_path_with_wildcard` noexcept, vectors); `include/simdjson/internal/jsonformatutils.h:17` (`escape_json_string::operator std::string() const noexcept` builds a `std::stringstream`).
+- Root cause: public result-returning APIs are declared `noexcept` but use throwing standard containers/streams; on allocation failure with exceptions enabled the process terminates instead of returning `MEMALLOC`.
+- Suggested fix: either catch `std::bad_alloc` in the noexcept entry points and return `MEMALLOC`, or avoid allocation in the common no-escape path of `object::at_pointer` (fast path already uses `at_key` directly) and drop `noexcept` where appropriate.
+
+#### M3-W1-DOMAPI-3 (P3): `escape_json_string` leaks stream fill state
+- Location: `include/simdjson/internal/jsonformatutils.h:48-55`.
+- Root cause: control-character escaping uses `std::hex`, `std::setw(4)`, `std::setfill('0')`, then restores only `flags(f)`. `flags()` does not restore the fill character, so the caller's stream keeps `fill == '0'` and later formatted output with width changes padding. `setfill` is sticky by the C++ standard.
+- Evidence: code inspection; simple repro: `std::ostringstream os; os << internal::escape_json_string(std::string_view("\\x01")); assert(os.fill() == '0');`.
+- Suggested fix: save and restore `out.fill()` around the escape formatting, or write the four hex digits directly.
+
+#### M3-W1-DOMAPI-4 (P3): element and forward-iterator equality ignore the document pointer
+- Location: `include/simdjson/dom/element-inl.h:585-590`; `include/simdjson/dom/array-inl.h:233-250`; `include/simdjson/dom/object-inl.h:226-243`.
+- Root cause: element `operator==`/`operator<` and array/object forward iterator equality compare only `tape.json_index`, not `tape.doc`. `array::reverse_iterator::operator==` (`array-inl.h:210-212`) compares both, showing the inconsistency. Elements from different documents at the same tape index compare equal; iterators from different containers with the same index compare equal.
+- Suggested fix: include `tape.doc == other.tape.doc` in equality; for ordering either compare doc pointer deterministically or document that ordering is within one document. Match `reverse_iterator`.
+
+#### M3-W1-ODCONT-1 (P3): ranges from result overloads leave a dangling iterator parent pointer
+- Location: `include/simdjson/generic/ondemand/ranges-inl.h:45-50,87-92,115-121`.
+- Root cause: `get_range(simdjson_result<array> result)` and `get_key_value_range(simdjson_result<object> result)` take the result by value and pass `result.value()` to the range constructor. Under `SIMDJSON_DEVELOPMENT_CHECKS`, the lvalue `begin() &` stores `parent = &result.first`, which dies when the helper returns. Destroying or moving the range calls `~array_iterator`/`~object_iterator`, which writes `parent->set_locked(false)` through a dangling pointer. The helpers are `simdjson_inline`, so ASan did not fire in the repro, but the lifetime is formally invalid.
+- Evidence: `/tmp/audit-m3/wave1/ondemand-containers-repro.cpp` iterates keys and prints done without crash; lifetime analysis from code.
+- Suggested fix: acquire the result into a named local that outlives the range, or construct the range without locking the ephemeral object (rvalue path that does not set parent).
+
+#### M3-W1-ODCONT-2 (P3): `array::raw_json()` lacks the locked guard that `object::raw_json()` has
+- Location: `include/simdjson/generic/ondemand/array-inl.h:102-110` vs `include/simdjson/generic/ondemand/object-inl.h:262-266`.
+- Root cause: `object::raw_json()` returns `OUT_OF_ORDER_ITERATION` when `locked` is true; `array::raw_json()` calls `consume()` unconditionally, so calling it during a live range-for over the same array advances the shared iterator mid-iteration.
+- Suggested fix: add the same `#if SIMDJSON_DEVELOPMENT_CHECKS if (locked) return OUT_OF_ORDER_ITERATION; #endif` guard.
+
+#### M3-W1-ODCORE-2 (P3): `parser::iterate_raw()` fresh parser with empty input does not allocate string_buf
+- Location: `include/simdjson/generic/ondemand/parser-inl.h:226-243` (condition at `:233` is `if (capacity() < json.length())`).
+- Root cause: unlike `iterate()` (`:92`) and `iterate_allow_incomplete_json()` (`:143`), the condition omits `|| !string_buf`. On a fresh parser with empty input, no allocation occurs and the returned iterator has a null `_string_buf_loc`. No string is present in empty input so immediate impact is low; later unescape/string paths on the iterator would operate on null. `iterate_raw` is documented `@private`.
+- Suggested fix: use `if (capacity() < json.length() || !string_buf)`, matching `iterate()`.
+
+#### M3-W1-ODCORE-3 (P3): `to_json_string()` and `operator<<` silently consume the element
+- Location: `include/simdjson/generic/ondemand/serialization-inl.h:36-41,69-115,140-154`; `document::raw_json()` at `document-inl.h:472-508` calls `consume()`; `value::raw_json()` at `value-inl.h:378-396` consumes containers.
+- Root cause: no copy/peek-only serialization path exists; `trimmed_raw_json`/docs do not state consumption, so printing `out << doc` or `to_json_string(obj)` then iterating yields `OUT_OF_ORDER_ITERATION`/dead document. Also `document::raw_json()` does not reject trailing content: `to_json_string(doc)` on `1 garbage` returns "1" with SUCCESS instead of TRAILING_CONTENT behavior.
+- Suggested fix: document the consumption in `serialization.h`/`serialization-inl.h` and `value.h` (or add a non-consuming raw span path via `raw_json_token`); decide whether `to_json_string(document&)` should report `TRAILING_CONTENT` like `get_double()`/`validate()`.
+
+#### M3-W1-NUM-1 (P3, latent): dead leading-zero check in direct int64/uint64 token parsers
+- Location: `include/simdjson/internal/direct_parse.h:66-82` (`parse_int64_token`), `:95-108` (`parse_uint64_token`).
+- Root cause: when `*p == '0'`, the code does `p++` only, so `digit_count == 1` always; `if (*digits == '0' && digit_count > 1)` can never fire. `"0123"` returns SUCCESS with `out = 0` and `p` pointing at `'1'`. Current sole caller `parse_document<int64_t/uint64_t>` (`:152-171`) rejects the leftover via `finish_ws_only`, so public `simdjson::from()` still rejects it correctly (verified by reading callers).
+- Suggested fix: in the `*p == '0'` branch, if the next byte is a digit, consume the digit run and return UNINITIALIZED.
+
+#### M3-W1-NUM-2 (P3): 19-digit exponent path relies on implementation-defined conversion
+- Locations: `include/simdjson/generic/numberparsing.h:1349-1351,1443-1445,1598-1600,1697-1699`; `include/simdjson/internal/direct_parse.h:561-562`.
+- Root cause: exponent accumulates in `uint64_t` with up to 19 digits accepted, then `exponent += exp_neg ? 0-exp : exp;`. A 19-digit exponent can exceed `INT64_MAX`; `0-exp` wraps and conversion of an out-of-range `uint64_t` to `int64_t` is implementation-defined in C++11. The later range check rejects the value so no wrong result is observable, but it is inconsistent with the #3193-capped `parse_exponent()` (`numberparsing.h:748-767`) and forces fallback for leading-zero exponents longer than 19 chars (e.g. `1e00000000000000000001`).
+- Suggested fix: mirror `parse_exponent`: clamp the accumulator before forming a signed value and skip leading zeros before the digit-count test.
+
+#### M3-W1-STR-1 (P3): `parse_string_tail` comment/invariant weaker than actual guard
+- Location: `src/generic/stage2/stringparsing.h:259` (comment) vs `:292` (guard `src + SIMDJSON_PADDING + 12 <= buf_end`).
+- Root cause: on loop exit `remaining` can be up to `SIMDJSON_PADDING + 11` (75), not `< SIMDJSON_PADDING` (64). The `memcpy` into `scratch[SIMDJSON_PADDING * 3]` (192 bytes) is safe: 75 + 64 max SIMD read = 139 < 192. No overflow is reachable today; the comment and invariant can drift from the arithmetic.
+- Suggested fix: tighten the guard or update the comment and add a `static_assert(SIMDJSON_PADDING * 3 >= SIMDJSON_PADDING + 12 + SIMDJSON_PADDING)`.
+
+#### M3-W1-STR-2 (P3, not reachable via public API): `decode_nearby_escapes` depends on stage-1 closing-quote invariant
+- Location: `src/generic/stage2/stringparsing.h:157,170-174`.
+- Root cause: in `decode_nearby_escapes<false,true>` the 12-byte bound is checked only for `\u` escapes; simple-escape and raw-copy loops have no `buf_end` check and stop only at an unescaped `"` or after 4 raw bytes. Safe only because stage 1 validated an unescaped closing quote exists in `[src, buf_end)`; caller is UNPADDED `tape_builder_impl<false>::visit_string` (`tape_builder.h:223`). Also uses signed `ptrdiff_t` comparison for `buf_end - src < 12`.
+- Suggested fix: pass `buf_end` checks into the simple-escape/raw-copy loops or add a development-check assumption; low priority since unreachable with validated documents.
+
+### Performance opportunities (wave 1, unmeasured unless noted)
+
+- M3-W1-DOMSTAGE2-P1 (perf-med): `tape_builder_impl::increment_count()` (`src/generic/stage2/tape_builder.h:206-209`, called from `json_iterator.h:170,188,214,228`) reloads `iter.dom_parser.open_containers` and does a memory read-modify-write per array element/object field; count is only read at `end_container()`. Caching the pointer in `json_iterator` or count in a local could remove a pointer load and reduce aliasing.
+- M3-W1-DOMSTAGE2-P2 (perf-med): `visit_root_number()` (`tape_builder.h:276-345`) always memcpys and memsets 64 padding bytes through `copy_and_parse_root_number` for padded single-number documents even when the next byte cannot extend the number.
+- M3-W1-DOMSTAGE2-P3 (perf-low): `parse_number_near_end()` (`tape_builder.h:297-314`) copies the 40-byte iterator and reconstructs a builder for numbers in the final 64 bytes of unpadded documents.
+- M3-W1-ODCONT-P1 (perf-low): `object::for_each` (`object-inl.h:110-124`) uses separate key/value selectors instead of the fused `field_key_and_colon` fast path (`value_iterator-inl.h:457-475`).
+- M3-W1-NUM-P1 (perf-low): direct `parse_double`/`parse_float`/`_in_string` (`generic/numberparsing.h:1353-1361,1447-1456,1602-1610,1701-1709`) send zero mantissa with out-of-table exponent (`0e-400`, 343 zero fraction) to fast_float fallback while `write_float` short-circuits zero.
+- M3-W1-NUM-P2 (perf-low): `parse_fraction_digits` SWAR loop (`generic/numberparsing.h:648-653`) reloads the same 8 bytes via `memcpy` after `parse_eight_digits_unrolled(p)` already read them (may be CSE'd by compiler).
+- M3-W1-STR-P1 (perf-med): `decode_nearby_escapes` is instantiated in every kernel even though it runs only when `BYTES_PROCESSED <= 16`; under C++11 `SIMDJSON_IF_CONSTEXPR` is a runtime `if` (`stringparsing.h:235,316,374`), forcing instantiation and branches in 32/64-byte hot loops.
+- M3-W1-STR-P2 (perf-med): `parse_string_safe` (`stringparsing.h:301-306`) lacks the adjacent `\u` do-while loop present in `parse_string` (`:206-212`), forcing a SIMD scanner pass per adjacent Unicode escape in UNPADDED DOM input.
+- M3-W1-STR-P3 (perf-low): `escape_json_char` (`internal/json_escape.h:149-161`) always memcpy's 6 bytes for 2-byte escapes, writing 4 junk bytes past produced output; callers over-reserve 6N slack.
+- M3-W1-FF-P1 (perf-low): fast_float `from_chars_fixed_format`/hinted specializations exist only for `chars_format::general`; clang retains runtime format-bit tests for `chars_format::json` (`fast_float.h:5211-5225,5853+`). `find_end_of_number` (`src/from_chars.cpp:38-45`) does a byte-wise pre-scan before fast_float on the adversarial slow path.
+
+### Verified-clean coverage (wave 1)
+
+- DOM stage2/parser: `src/generic/stage2/{amalgamated,base,dependencies,json_iterator,logger,tape_builder,tape_writer}.h`, `src/generic/dom_parser_implementation.h`, `include/simdjson/generic/dom_parser_implementation.h`, `include/simdjson/dom/{base,parser,parser-inl,document,document-inl}.h`. Checked depth limits, malformed input paths, tape writer bounds, BIGINT-as-string capacity, padding contracts, parser reuse, allocation overflow checks.
+- DOM API: `include/simdjson/dom/{element,element-inl,array,array-inl,object,object-inl,serialization,serialization-inl}.h`, `include/simdjson/internal/{tape_ref,tape_ref-inl,tape_type,jsonformatutils}.h`. Checked accessors, iterators, escaping/serialization, integer fast path, tape traversal, exception conversions.
+- On-Demand core: `include/simdjson/generic/ondemand/{amalgamated,base,dependencies,json_type*,json_iterator*,logger*,token_iterator*,value*,document*,parser*,raw_json_string*,serialization*}.h`, `ondemand.h`. Checked rewind/abandon, validate/visit, one-pass visit, raw_json bounds, token_iterator peek bounds, parser allocation.
+- On-Demand containers: `array*`, `array_iterator*`, `object*`, `object_iterator*`, `field*`, `key_selector.h`, `value_iterator*`, `ranges*`, `deserialize.h`, `std_deserialize.h`, `compile_time_accessors.h`. Checked key_selector PHF/window matching, iterator locking, value_iterator bounds, wildcard/path helpers.
+- fast_float: `include/simdjson/internal/fast_float.h` (v9.0.2, only vendoring name/pragma transforms; JSON path end-to-end).
+- numbers: `include/simdjson/generic/numberparsing.h`, `include/simdjson/internal/{numberparsing,numberparsing_tables,four_digits,write_uint,direct_parse}.h`, `src/from_chars.cpp`, `src/internal/numberparsing_tables.cpp`. Not fully reviewed in wave 1: `src/to_chars.cpp`, `four_digits` table values, full `numberparsing_tables.cpp` (wave 2).
+- strings/UTF-8: `include/simdjson/internal/{json_escape,jsoncharutils_tables}.h`, `src/internal/jsoncharutils_tables.cpp`, `include/simdjson/generic/jsoncharutils.h`, `src/generic/stage1/{json_string_scanner,json_escape_scanner}.h`, `src/generic/stage2/stringparsing.h`. Tables verified programmatically (quotable/control/structural/digit_to_val32), surrogate handling, scanner invariants, escape finders.
+
+## Wave 2
+
+In progress (14:20-15:00 UTC): DOM/On-Demand validation parity, strings deep repro, On-Demand core verification, frontend performance measurement, On-Demand containers edge audit, DOM API verification, numbers deep verification and to_chars/tables audit. Results will be appended to this report.
