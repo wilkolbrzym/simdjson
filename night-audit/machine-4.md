@@ -466,3 +466,163 @@ Wave 3 returned reports from C1, C2, C3, C4, C5, C6. C7 (portability/flags matri
 
 ### C7 clean areas
 - `jsonpathutil.h`: `parse_json_pointer_array_index` overflow guard exact (`array_index > (SIZE_MAX - digit)/10`), signed/unsigned char digit conversion safe; `get_next_key_and_json_path`, `split_json_path`, `parse_wildcard_json_path` bounds consistent. `padded_string_view-inl.h`: `slice_at` overflow guards, padding/underflow checks, `remove_utf8_bom`, `pad`/`pad_with_reserve`, `needs_allocation` modulo/uintptr arithmetic. `padded_string-inl.h`: `allocate_padded_buffer` overflow check, `append` overflow check, builder `reserve` overflow guards, Windows `size == 0`/32-bit guard, POSIX zero-size returns invalid cleanly. `json_string_builder-inl.h` partial: `capacity_check` overflow, 6x guards, integer-array bounds, string range bounds, `grow_buffer`/`move_to`. `convert-inl.h` partial: direct buffer length/capacity guards. C7 did not run the compile-file matrix (covered by D3 in wave 4) and did not finish fractured_json/reflected builder/MSVC/signedness sweeps.
+
+---
+
+# Machine 4 - Night audit report - wave 4
+
+Wave 4 window: 15:27-16:07 UTC, 2026-12-31. Baseline: upstream `origin/master` `7ed5fb4` (all findings verified there). Static audit plus standalone runtime repros against an extracted origin/master tree; no repo changes, no CMake builds.
+
+Agents (7 disjoint slices):
+
+1. Runtime reproduction and minimal-fix validation for open findings
+2. Docs remainder, doc snippets, sjmin behavior
+3. Portability/flags matrix and 32-bit arithmetic (C7 leftovers)
+4. Streaming unresolved candidates
+5. Tools/scripts/benchmark remainder
+6. Fractured JSON runtime, reflection edge cases
+7. ODR/static-inline/constexpr sweep, exceptions-off guards, Windows hazards, subheader self-containment
+
+## Findings
+
+### M4-W4-01: `release.py` upstream freshness check is a no-op (`git log HEAD..` == `HEAD..HEAD`) (P3, release script bug)
+- **Location:** `tools/release.py:46-50`.
+- **Evidence:** after `git remote update`, the script runs `call_command(["git", "log", "HEAD..", "--oneline"])` and exits only if output is non-empty. A revision range with both sides omitted defaults to `HEAD`, so `HEAD..` expands to `HEAD..HEAD`, always empty. The check cannot detect that local `master` is behind `origin/master`; a release can be cut from a stale checkout. (p1-13 fixed the separate amalgamation exit-code bug at lines 157-158, not re-reported.)
+- **Suggested fix:** compare against the upstream ref explicitly, e.g. `git log HEAD..@{upstream} --oneline` (or `HEAD..origin/master`), and check the command's return code.
+- **Confidence:** high.
+
+### M4-W4-02: Double result differ reports mismatch but returns success; sign-different ULP distance uses 32-bit float bias (P3, benchmark correctness)
+- **Location:** `benchmark/json_benchmark/diff_results.h:115-125` and `:128-135`.
+- **Evidence:** in `result_differ<double,double>::diff`, the `different` branch calls `state.SkipWithError(...)` and then unconditionally `return true;` (line 125). Other specializations return `false` on mismatch, and `run_json_benchmark` relies on `if (!bench.diff(state, reference)) return;` (`benchmark/json_benchmark/run_json_benchmark.h:38`) to stop; a double mismatch still runs the full benchmark loop. Separately, `f64_ulp_dist` (line 134) uses `0x80000000` (2^31, float-scale) instead of a 64-bit double sign bias in the opposite-sign branch (`int64_t(ub ^ ua) < 0`), so the distance for opposite-sign values (including `-0.0` vs `+0.0`) is nonsensical. Reachable for `point` comparisons (`benchmark/json_benchmark/point.h:16-18`) used by `kostya`/`large_random` benchmarks (generated inputs are non-negative).
+- **Suggested fix:** return `false` after `SkipWithError`; replace opposite-sign ULP distance with a correct double implementation (mask sign bit and add 64-bit bias, or normalize sign-magnitude to monotonic integer).
+- **Confidence:** high for `return true`; medium-high for the constant.
+
+### M4-W4-03: `parse_stream.cpp` baseline and best-batch modes are unreachable; baseline parse errors are ignored (P3/perf, broken benchmark mode)
+- **Location:** `benchmark/dom/parse_stream.cpp:13-15`, `:33-69`, `:130-166`.
+- **Evidence:** `test_baseline`, `test_per_batch`, `test_best_batch` are file-scope booleans initialized at lines 13-15 and never assigned from `argv` or anything else; `main` only checks `argc`, so the entire baseline block (lines 33-69) and best-batch block (lines 130-166) are dead code. Inside the dead baseline block, `parser.parse(line);` at line 54 discards the result, and `parse_res` is initialized to `SUCCESS` and never updated, so the failure check at lines 65-68 is also dead. `<sstream>` is used without an explicit include.
+- **Suggested fix:** add CLI flags to set these booleans (or delete dead modes); capture the parse error (`auto err = parser.parse(line).error(); if (err) parse_res = err;`) or exit immediately; include `<sstream>`.
+- **Confidence:** high.
+
+### M4-W4-04: `scripts/transitions` cannot run: include path and Makefile output path are stale (P3, broken dev script)
+- **Location:** `scripts/transitions/generatetransitions.cpp:1`, `scripts/transitions/Makefile:1-7`.
+- **Evidence:** `generatetransitions.cpp:1` includes `"../src/stage3_ape_machine.cpp"`, resolving relative to `scripts/transitions/` to `scripts/src/stage3_ape_machine.cpp` (no such directory). The Makefile declares target `../../include/transitions.h` (line 1) but the recipe writes `../../include/jsonparser/transitions.h` (line 4), so even if compilation worked the declared output would never be produced. Legacy, unreferenced by any build/CI file.
+- **Suggested fix:** remove the stale script, or update it to the current stage-2 dispatch source and fix output path/declared target.
+- **Confidence:** high.
+
+### M4-W4-05: `perfdiff` tab-field error handling wraps `npos` to 0 and can throw uncaught (P3, benchmark check-script error path)
+- **Location:** `benchmark/dom/perfdiff.cpp:46-57`.
+- **Evidence:** in `readThroughput`, when fewer than 5 tabs are found, line 51 prints an error but does not return/fail; line 53 does `pos++` where `pos == std::string::npos`, wrapping to `0`. The loop then searches from 0 and `line.substr(pos)` / `std::stod` is applied to the whole line, which for a non-numeric diagnostic line throws uncaught `std::invalid_argument` instead of reporting malformed benchmark output cleanly. Normal `parse -t` output has enough fields, so this is an error-path bug.
+- **Suggested fix:** on `pos == npos`, print error and return/exit failure (or wrap `std::stod` in try/catch with a clear diagnostic); use checked bounds rather than incrementing `npos`.
+- **Confidence:** high.
+
+### M4-W4-06: `doc/sjmin.md` documents a `sjq` tool and `SIMDJSON_SJQ` option that do not exist in the repo (P2, doc/contract mismatch)
+- **Location:** `doc/sjmin.md:33-35`, `:146`, `:149`, `:185`.
+- **Evidence:** lines 33-35 say "With `SIMDJSON_BUILD_TOOLS=ON`, the [`sjq`](../tools/sjq/README.md) processor is built and installed as well; pass `-D SIMDJSON_SJQ=OFF` to build `sjmin` alone." `git ls-tree origin/master tools/` contains only `CMakeLists.txt`, `prepare_doxygen.sh`, `release.py`, `sjmin.cpp`, `vendor_fast_float.sh`; no `tools/sjq/`, no `SIMDJSON_SJQ` option anywhere in the tree. `README.md:198` describes `sjq` as a separate project (`https://github.com/simdjson/sjq`), so the relative links at lines 34 and 146 are dead and examples `sjq empty data.json && sjmin data.json` (line 149) and `sjq -c .` (line 185) rely on a binary this build does not produce.
+- **Suggested fix:** remove the `sjq` build/install claim and `-D SIMDJSON_SJQ=OFF` sentence; link `sjq` to `https://github.com/simdjson/sjq`; keep `jq`/`sjq` examples only as external tools.
+- **Confidence:** high.
+
+### M4-W4-07: `doc/iterate_many.md` contains a C++ syntax error in the C++20 `tag_invoke` snippet (P3, docs)
+- **Location:** `doc/iterate_many.md:842`.
+- **Evidence:** `std::cerr << simdjson::error_message(error); << std::endl;` — a stray `;` terminates the statement before `<< std::endl`; extracted snippet compiled with `g++ -std=c++20 -fsyntax-only -I include` fails with `error: expected primary-expression before '<<' token`.
+- **Suggested fix:** remove the semicolon after `simdjson::error_message(error)`.
+- **Confidence:** high.
+
+### M4-W4-08: `doc/performance.md` server-loop snippets do not compile (P3, docs)
+- **Location:** `doc/performance.md:93-102`, `:109-119`.
+- **Evidence:** both snippets contain duplicate variable declaration `padded_string json;` followed by `padded_string json = padded_string::load(request.body);` (lines 96-97 and 113-114; GCC: "redeclaration of 'simdjson::padded_string json'"); `parser.allocate(1000*1000)  // Fix the capacity to 1 MB` (line 110) misses a semicolon; `auto error = parser.iterate(json);` (lines 98, 115) yields `simdjson_result<ondemand::document>`, not `error_code`, so `if (error == CAPACITY)` (lines 100, 117) fails ("no match for 'operator=='"); line 94 also references `json` before any declaration.
+- **Suggested fix:** remove duplicated declaration, extract the document with `ondemand::document doc; auto error = parser.iterate(json).get(doc);`, compare `error == CAPACITY`, add missing semicolon.
+- **Confidence:** high.
+
+### M4-W4-09: `doc/sjmin.md` example version is stale (`5.3.0` vs current `5.6.0`) (P3, docs)
+- **Location:** `doc/sjmin.md:73-76`.
+- **Evidence:** doc shows `sjmin (simdjson) 5.3.0`; `tools/sjmin.cpp:68` prints `SIMDJSON_VERSION`, and `include/simdjson/simdjson_version.h:7` defines `"5.6.0"` on origin/master (singleheader also 5.6.0), so actual output is `sjmin (simdjson) 5.6.0`.
+- **Suggested fix:** update example to `5.6.0` or avoid hard-coding a version.
+- **Confidence:** high.
+
+### M4-W4-10: `doc/iterate_many.md` Windows `padded_memory_map` fallback description contradicts implementation (P3, docs)
+- **Location:** `doc/iterate_many.md:306-312`.
+- **Evidence:** doc says "for those rare cases, it transparently falls back to reading the file into a heap-allocated padded buffer so that the returned view always has `SIMDJSON_PADDING` accessible zero bytes after the file content." Implementation in `include/simdjson/padded_string-inl.h:435-567` uses `VirtualAlloc2` placeholder + committed zero pages (`padding_view_`) for trailing padding; there is no heap-allocated padded-buffer fallback. Header comment at `include/simdjson/padded_string.h:290-296` says "always achieve true zero-copy mapping".
+- **Suggested fix:** describe the `VirtualAlloc2` placeholder/zero-page padding path instead of a heap fallback.
+- **Confidence:** medium-high (source-based; Windows path not compiled).
+
+## Runtime reproduction results (agent D1)
+
+Repros compiled at `-std=c++17 -O0` against extracted origin/master headers and `/tmp/c4/simdjson.o`; no repo edits.
+
+| Finding | Result | Observed |
+|---|---|---|
+| M4-W1-05 | **Reproduced** | DOM scalar `at_pointer("/x~0~")` -> `NO_SUCH_FIELD`; `/a~0~2` -> `NO_SUCH_FIELD`; `/a~` -> `INVALID_JSON_POINTER`. DOM object `"/x~0~"` -> `INVALID_JSON_POINTER`. On-Demand scalar `/x~0~` -> `NO_SUCH_FIELD`. |
+| M4-W1-06 | **Reproduced** | `{"":1}`: `doc.at_path("$.")` -> `SUCCESS value=1`. `{"a":{"":42},"":{"a":7}}`: `at_path("$.a.")` -> `SUCCESS value=42`; `at_path("$..a")` -> `SUCCESS value=7`; `at_path_with_wildcard("$..a")` -> `SUCCESS count=1`; `at_path_with_wildcard("$.")` -> `SUCCESS count=1`; On-Demand `doc.at_path("$.a.")` -> `SUCCESS value=42`. |
+| M4-W1-22 | **Reproduced (SIGSEGV)** | After `allocate(1024)` + move, `a.capacity()=1024`, `b.capacity()=1024`; fresh moved-from `a.iterate_raw(small)` segfaults (exit 139). Calling `a.iterate()` first repairs state, so direct `iterate_raw()` is required to hit the null `implementation`. |
+| M4-W2-10 | **Reproduced** | On-Demand `object.at_pointer("")`, `object.at_path("$")`, `array.at_pointer("")`, `array.at_path("$")` all -> `INVALID_JSON_POINTER`; `document.at_pointer("")`, `document.at_path("$")`, `value(object).at_pointer("")`, `value(object).at_path("$")`, DOM `object.at_pointer("")`, DOM `array.at_pointer("")`, DOM `document.at_path("$")`, DOM `array.at_path("$")` all -> `SUCCESS`. |
+| M4-W3-04 | **Reproduced (compile fail)** | `g++ -std=c++17 -fsyntax-only -I/tmp/c4tree/include` fails with `std::is_copy_constructible_v<simdjson::padded_string>` instantiated from `std::variant<simdjson::padded_string_view, simdjson::padded_string>` at `padded_string_view.h:155` (incomplete type). |
+| M4-W2-13 | **Reproduced** | `fractured_json_string(R"({"a": [1, 2,)")` returns input unchanged (`same=1`); valid `{"a":[1,2]}` returns `{ "a": [1, 2] }`. Parse errors pass through as success. |
+| Lead (a) ASan default `padded_string` | **Not reproduced (safe)** | `dom::parser p; simdjson::padded_string ps;` (`size=0 data=null`): `p.parse(ps)` -> `EMPTY`; On-Demand `p.iterate(ps)` -> `EMPTY`; empty `padded_string` -> `EMPTY`. ASan run clean (exit 0). Empty-input short-circuit prevents null read. |
+
+- **M4-W2-11 contract/test conflict confirmed:** `tests/fractured_json_tests.cpp:1587-1651` (`always_expand_depth_test`) block 2 parses a root uniform array with `always_expand_depth = 0` and requires table-aligned rows (`{"id": 1, "name": "Alice"}` etc.); comment says "A uniform array at the root is still table-formatted, not exploded into one fully-expanded object per row." Block 3 checks `{"a":{"x":1,"y":2}}` with `always_expand_depth = 1` expects expanded output. Header contract `fractured_json.h:60-64` says the option forces elements close to the root to always fully expand (`0 = root node only; 1 = root node and its children`). Maintainer decision needed (doc vs test).
+- **Minimal-fix validation not completed before hard stop:** `/tmp/d1fix` copy made and target code inspected (`dom/element-inl.h:505-520`, `generic/ondemand/value-inl.h:406-424`, `ondemand/object-inl.h:307-310`, `array-inl.h:153-156`, `parser-inl.h:226-243`, `padded_string_view.h:155`), but no patches applied or after-repros run. Notes: M4-W1-05 duplicate exists in DOM and On-Demand; M4-W2-10 patch needs On-Demand object/array self-value construction and must update `tests/ondemand/ondemand_json_pointer_tests.cpp:404-405`; M4-W1-22 guard should mirror `iterate()` (`capacity() < json.length() || !string_buf` plus `!implementation`). Tests affected: M4-W2-10 lines 404-405; M4-W2-11 test above; M4-W1-05 only single-tilde invalid cases covered (`tests/dom/pointercheck.cpp:216-217`); M4-W1-22 no moved-from parser test; M4-W3-04 header-only.
+
+## Portability corroboration (agent D3)
+
+D3 independently re-derived the same `padded_memory_map` 32-bit overflow and `padded_input` empty/null padding issues already reported as M4-W3-13/M4-W3-14 (not duplicated as new findings; severity low practical reachability). D3 did not run the C++11/14/17/20 and `-fno-exceptions` compile matrix or the MSVC/MinGW/signedness sweeps; these remain open for a later wave. One weak additional candidate noted: `include/simdjson/convert-inl.h:78` `m_direct_cap >= m_direct_len + SIMDJSON_PADDING` can wrap for `m_direct_len > SIZE_MAX - 64`, not realistic with an allocated buffer (recorded for completeness, not promoted to a finding).
+
+## Clean areas / partial coverage (wave 4)
+
+- **Docs/examples (D2):** `examples/quickstart/*.cpp` all six compile cleanly in C++17 (noexcept variants with `-DSIMDJSON_EXCEPTIONS=0`). `doc/sjmin.md` behavioral claims verified against `tools/sjmin.cpp` (exit codes 0/1/2, help/version status 0, `--`, unknown-option format, `-o` handling, option placement, extra-operand error, output opened only after input read+minify, nothing written on input failure, stdin message, binary mode, no-exceptions compatibility) except version example and minor stdin-failure wording. `doc/sjmin.md` library snippet compiles in exceptions and no-exceptions modes; minify behavior claims match `json_minifier.h`; build/install claims accurate apart from sjq. `doc/iterate_many.md` API names/claims checked (iterate_many overloads, stream_format, DEFAULT_BATCH_SIZE, slice_at, padded_mmap/view/is_valid, current_index/source/error, truncated_bytes, comma_delimited_array, parser.threaded); threaded-slicing and chunked process_stream snippets compile cleanly; only F2 in C++20 tag_invoke snippet. `doc/performance.md` parser-reuse snippet compiles after adding `using namespace std`. `doc/ondemand_design.md`/README snippets inspected; README quickstart matches compiled example. `doc/growing.md` does not exist. Remaining: systematic compile of every doc code block, runtime checks of iterate_many claims.
+- **Tools/scripts/benchmarks (D5):** `tools/prepare_doxygen.sh`, `tools/vendor_fast_float.sh` (generated `internal/fast_float.h` matches transformations and compiles), `tools/CMakeLists.txt`; `scripts/javascript/*`, `ruby/kostya_large.rb`, `addcmakeppa.sh`, `setupfortesting/*`; `fuzz/build_corpus.sh`, `build_fuzzer_variants.sh`, `build_like_ossfuzz.sh`, `fuzz/CMakeLists.txt`; `benchmark/CMakeLists.txt`, `benchmark/dom/CMakeLists.txt`, `checkperf.cmake`, `simdjson-user-cmakecache.cmake`; `benchmark/json_benchmark/run_json_benchmark.h` (noted missing `return` after `SkipWithError` on reference/warmup failure paths lines 35/37/43, low impact); `file_runner.h:26`/`string_runner.h:15` base `after_run` call typo, no observable behavior change; `fuzz/FuzzUtils.h:94` `ulen < Size` off-by-one (fuzz coverage only). Remaining: `benchmark/bench_*.cpp` bodies, `benchmark/static_reflect/*`, individual `fuzz_*.cpp` harnesses beyond prior waves.
+- **Runtime repros (D1):** all listed above; `/tmp/d1` artifacts; M4-W2-11 conflict confirmed; ASan lead (a) clean.
+- **Portability (D3):** padded_string constructors/append/load/move, builder reserve/append/convert overflow checks, padded_string_view constructor normalizations/padding/slice_at, JSONPath/pointer arithmetic, `string_builder` capacity checks, `json_builder.h` size_bound gating, `buffer_allocator.h` allocation overflow guard, `minify.h` declarations. Compile matrix and MSVC/signedness sweeps remain open.
+- **Streaming (D4), fractured/reflection runtime (D6), ODR/header sweep (D7):** reports pending at publication; any late additions will be appended to issue #3 and the PR file as a comment/update.
+
+## Status
+Wave 4 returned reports from D1, D2, D3, D5. D4, D6, D7 (and completion of D1 fix validation / D3 compile matrix) continue in a later wave.
+
+## Late wave-4 additions (agents D6, D7 returned after initial draft)
+
+### M4-W4-11: `padded_string` cannot be constructed from a string literal / `const char*` (P2, bug/public API)
+- **Location:** `include/simdjson/padded_string.h:50` (`padded_string(const std::string&)`) and `:56` (`padded_string(std::string_view)`); definitions `include/simdjson/padded_string-inl.h:87,96`.
+- **Evidence:** both constructors are viable via one user-defined conversion from `const char*` (`-> std::string` vs `-> std::string_view`), so direct-initialization is ambiguous in C++11/14/17. Verified on extracted origin/master: `num=0; g++ -std=c++17 -fsyntax-only -I/tmp/c4tree/include` on `simdjson::padded_string p("{}");` fails: `error: call of overloaded 'padded_string(const char [3])' is ambiguous`, candidates `padded_string(std::string_view)` and `padded_string(const std::string&)`. Copy-init (`simdjson::padded_string ps = "{}";`) fails with "conversion from 'const char [3]' to non-scalar type ... requested". No single-argument `const char*` overload exists (only `(const char*, size_t)`). Affects `const padded_string json = "..."` patterns unless `_padded`/`std::string` is used.
+- **Suggested fix:** add a single-arg `const char*` constructor (strlen, with null check) or constrain one overload (make `std::string_view` the only source of truth and delete/make explicit the `std::string` one); add a test constructing from a literal and `const char*`.
+- **Confidence:** high (deterministic g++ 13 repro in C++11/14/17).
+
+### M4-W4-12: `compile_time_json-inl.h` include guard is never defined (P3, header hygiene)
+- **Location:** `include/simdjson/compile_time_json-inl.h:10` (`#ifndef SIMDJSON_GENERIC_COMPILE_TIME_JSON_INL_H`) with no matching `#define`; only other occurrence is closing `#endif` at `:917`.
+- **Evidence:** `grep -n SIMDJSON_GENERIC_COMPILE_TIME_JSON_INL_H` returns only lines 10 and 917; lines 10-12 go directly from `#ifndef` to `#if SIMDJSON_STATIC_REFLECTION`. When `SIMDJSON_STATIC_REFLECTION=1` and the header is included twice (e.g. `simdjson.h` plus `compile_time_json-inl.h`, or another header includes it), all templates/consteval functions are redefined. With reflection off the body is empty so the bug is masked.
+- **Suggested fix:** add `#define SIMDJSON_GENERIC_COMPILE_TIME_JSON_INL_H` after line 10 (outside the reflection block is conventional).
+- **Confidence:** high from source; no C++26 compiler to reproduce directly.
+
+### M4-W4-13: `internal/direct_parse.h` is not self-contained in C++17; uses `concept` unguarded (P3, header self-containment)
+- **Location:** `include/simdjson/internal/direct_parse.h:397` (`concept` keyword).
+- **Evidence:** standalone `printf '#include "simdjson/internal/direct_parse.h"\n' | g++ -std=c++17 -fsyntax-only -Iinclude` fails: `error: 'concept' does not name a type; did you mean 'const'?`. Normal path includes it only from `convert-inl.h` inside `#if SIMDJSON_SUPPORTS_CONCEPTS`, so masked for standard users, but the header is installed under `include/simdjson/internal/` and fails direct inclusion in C++17 (other `internal/*.h` headers passed).
+- **Suggested fix:** wrap the concepts-dependent body (or whole header, like `convert.h`/`concepts.h`) in `#if SIMDJSON_SUPPORTS_CONCEPTS` and include `simdjson/compiler_check.h` if needed.
+- **Confidence:** high (deterministic compile repro).
+
+### M4-W4-14: Unparenthesized `numeric_limits<...>::max()/min()` in tests and unqualified `min`/`max` in benchmark header (P3, Windows macro hazard)
+- **Location:** `tests/dom/integer_tests.cpp:71,73` (`numeric_limits<int64_t>::max()`, `numeric_limits<uint64_t>::max()`), `tests/builder/static_reflection_edge_cases_tests.cpp:130,131` (`std::numeric_limits<int>::max()`/`min()`), `benchmark/benchmarker.h:48,533-534` (`using std::min;` then unqualified `min(...)`/`max(...)`).
+- **Evidence:** violate the AGENTS `<windows.h>` rule; none of the files includes `<windows.h>` directly, so Windows CI is not currently broken, but the pattern is unsafe for users who include `<windows.h>` without `NOMINMAX` before these headers/tests. All `include/`/`src/` uses are correctly parenthesized, including `nonstd/string_view.hpp`.
+- **Suggested fix:** parenthesize `(std::numeric_limits<T>::max)()` / `(std::min)` etc.
+- **Confidence:** high on source; low practical impact.
+
+### M4-W4-15: `constevalutil.h` includes `<string_view>` unconditionally from the C++11 path (P3, low confidence, portability)
+- **Location:** `include/simdjson/constevalutil.h:5` (`#include <string_view>`), unconditionally included by `include/simdjson/base.h:13` (and `simdjson.h`) in all standards; body using it is guarded by `SIMDJSON_SUPPORTS_CONCEPTS`/`SIMDJSON_CONSTEVAL`.
+- **Evidence:** GCC/libstdc++ 13 compiles `<string_view>` in `-std=c++11` mode (empty/guarded content), so standalone C++11 checks pass; toolchains whose standard library does not provide the header before C++17 (or `__has_include(<string_view>)` false) would fail. Inconsistent with the `__has_include`/`SIMDJSON_HAS_STRING_VIEW` handling in `common_defs.h:256-296`.
+- **Suggested fix:** move `<string>`/`<string_view>`/`<array>` includes inside `#if SIMDJSON_SUPPORTS_CONCEPTS`/`#if SIMDJSON_CONSTEVAL` (or gate on `SIMDJSON_CPLUSPLUS17`).
+- **Confidence:** low/medium (not reproducible on this host's libstdc++).
+
+### M4-W4-16: Reflected/renamed JSON keys with embedded NUL are silently truncated during serialization (P2, bug/asymmetry)
+- **Location:** `include/simdjson/annotations.h:450-452` (`get_json_key_name` returns `const char*` from `detail::json_key_name(dm).data()`); `include/simdjson/generic/builder/json_builder.h:327` (`atom_key::escaped`), `:338-341` (`cached_enum_key`).
+- **Evidence:** `rename<"...">`/`alias<"...">` use `fixed_string` and `rename_t<Name>::key_size = Name.view().size()`, so an embedded NUL in the literal is preserved through `detail::json_key_name()` (returns a sized `std::string_view`; `consteval_to_quoted_escaped` has an explicit `\u0000` control-char entry). `atom_key::escaped()` calls `constevalutil::consteval_to_quoted_escaped(simdjson::get_json_key_name<dm>())`, which takes `const char*`, so the implicit `std::string_view(const char*)` uses `strlen` and truncates at the first NUL. Same in `cached_enum_key`. Contrast `extract_fields` at `json_builder.h:968-969`, which correctly takes `detail::json_key_name(mem)` as a sized `string_view` and preserves the NUL. Result: `to_json` emits a truncated key (and `enum_bound`/`atom_key` padding lengths computed from truncated key), while `get<T>`/deserialization via `json_key_names()` expects the full key with `\u0000` (asymmetric/lossy round trip).
+- **Suggested fix:** compute `atom_key::escaped()` and `cached_enum_key` directly from `simdjson::detail::json_key_name(dm)`/`json_key_name(enum_val)` (sized `string_view`); consider changing `get_json_key_name` to return `std::string_view` or adding a size-returning variant.
+- **Confidence:** high (static; C++26 reflection cannot be compiled on this host).
+
+### Runtime confirmations of wave-3 fractured findings (agent D6)
+- **M4-W3-01 confirmed runtime:** `fractured_json_options o; o.max_table_row_complexity = 0;` on `[{"a":{"b":1}},{"a":{"b":2}}]` (rows complexity 2, documented max 0 = scalars only) emits nested table formatting (`{ "a": {"b": 1} }` rows), proving the table-column path (`format_table_object_row` with nested column `b`) and that `max_table_row_complexity=0` is bypassed because compact-multiline sets `is_uniform_array` and `decide_layout` never rechecks table row complexity.
+- **M4-W3-03 confirmed runtime:** `max_compact_array_complexity = SIZE_MAX`, `enable_table_format=false`, `max_total_line_length=30`, JSON `[1,2,3,4,5,6,7,8,9,10]` outputs expanded one-per-line; control with `max_compact_array_complexity=2` outputs compact multiline. Confirms `max_compact + 1` wrap at `fractured_json-inl.h:548`. `indent_spaces = 2^63`: `decide_layout` at depth 1 returns expanded (3), at depth 2 returns single_line (0) because `depth * indent_spaces` wraps to 0; with `indent_spaces = (SIZE_MAX/3)+1`, depths 0..4 return single_line, expanded, expanded, single_line, expanded (products 0, 6.1e18, 1.2e19, 2, 6.1e18), confirming unchecked multiplication at `:450-452,534-538,543-545,564-566`. Full formatting with huge indent was avoided because `print_indents` at depth 1 loops `indent_spaces` times (hang).
+
+## Additional D7 clean areas
+- **Exceptions-off guard audit:** script over all `include/` headers (excluding `nonstd`) tracking `#if SIMDJSON_EXCEPTIONS` / `__cpp_exceptions` / `_CPPUNWIND` and `#else` branches found no real unguarded `throw`/`try`/`catch`; all hits are comments or inside exception guards. `json_string_builder-inl.h`/`padded_string_view-inl.h` guard try/catch on `__cpp_exceptions || _CPPUNWIND`; `json_builder.h` on `SIMDJSON_EXCEPTIONS`. Instantiation-heavy `-fno-exceptions -DSIMDJSON_EXCEPTIONS=0` probe was incomplete (remaining failures were test-call misuse, not library exceptions).
+- **C++11 leak/ODR sweep:** `if constexpr` occurrences in `concepts.h`, `convert-inl.h`, `array.h`, `compile_time_json-inl.h`, `json_builder.h`, `fast_float.h` are behind C++17/20/26 guards; `inline constexpr`/variable templates under C++20/26 guards; `jsonpathutil.h`/`implementation.h` compile in C++11; one-TU `simdjson.h` C++17 compile succeeded; two-TU ODR link check not completed.
+- **ASCII:** no non-ASCII bytes under `include/`. Standalone C++11 top-level headers all passed except known M4-W2-15 (`convert.h`/`dom.h`/`ondemand.h`, root cause `dom/document_stream.h:292` and `generic/ondemand/parser-inl.h:204`) and M4-W3-04 (`padded_string_view.h` C++17). Standalone C++17 subheader sweep partial: `dom/array-inl.h`, `dom/base.h`, `dom/document-inl.h`, `dom/element-inl.h`, `dom/object-inl.h`, `dom/serialization-inl.h`, `error-inl.h`, `padded_string-inl.h`, `builtin.h`, `builtin/base.h`, `builtin/builder.h`, `builtin/implementation.h`, `internal/atomic_ptr.h`, `internal/dom_parser_implementation.h`, `internal/four_digits.h`, `internal/fractured_formatter.h`, `internal/instruction_set.h`, `internal/json_escape.h`, `internal/jsonformatutils.h`, `internal/json_structure_analyzer.h`, `internal/partial_load.h`, `internal/tape_ref.h`, `internal/tape_ref-inl.h`, `internal/tape_type.h`, `internal/write_uint.h` passed; `dom/document_stream-inl.h`, `dom/fractured_json-inl.h`, `dom/parser-inl.h`, `builtin/ondemand.h` fail only from known M4-W2-15 causes.
+- **Windows min/max in `include/` and `src/`:** all parenthesized; no `<windows.h>` included by library headers/sources; only `tests/memory_map_tests.cpp` and `tests/ondemand/ondemand_cacheline.cpp` include `<windows.h>` (with NOMINMAX / no min-max use).
+- Note: D7-04 (RVV `simdutf_vrgather_u8m1x2/x4` unprefixed macros at `rvv-vls/intrinsics.h:10,17`) is the same item already listed under M4-W1-12, not a new finding.
+- Remaining: full header-guard sweep (only `compile_time_json-inl.h` confirmed missing), include-cycle graph, standalone sweep for remaining subheaders (`generic/**`, kernel headers, `nonstd`), full C++14/20/23 matrix, two-TU ODR link check, D6 pair/tuple/non-string-map reflection, M4-W3-02 stack threshold, nested table-column perf.
