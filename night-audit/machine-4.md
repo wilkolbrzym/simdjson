@@ -437,3 +437,32 @@ Agents (7 disjoint slices):
 
 ## Status
 Wave 3 returned reports from C1, C2, C3, C4, C5, C6. C7 (portability/flags matrix) did not return before publication; its remaining items continue in wave 4.
+
+## Late wave-3 additions (agent C7 returned after initial publication)
+
+### M4-W3-13: POSIX `padded_memory_map` truncates/overflows 32-bit sizes (P2, bug; refines M4-W1-03)
+- **Location:** `include/simdjson/padded_string-inl.h:411-412` (`size = static_cast<size_t>(st.st_size); size_t total_size = size + SIMDJSON_PADDING;`).
+- **Evidence:** no check that `st.st_size` fits `size_t` and no `size + SIMDJSON_PADDING` overflow check. On 32-bit POSIX with 64-bit `off_t`, a file larger than 4 GiB truncates: `2^32 + N` yields `size = N`, the anonymous `mmap(N+64)` succeeds, `mmap(..., N, MAP_FIXED, fd, 0)` succeeds, and `view()` returns a silently truncated prefix as a valid map. A size near `SIZE_MAX` wraps `total_size`, then the `MAP_FIXED` map of the huge `size` fails or mismatches the reservation. The Windows branch (`:464-470`) explicitly rejects `file_size > SIZE_MAX - SIMDJSON_PADDING` under `SIMDJSON_IS_32BITS`; also its `file_region` round-up at `:488` is not covered for sizes in `(SIZE_MAX-4095, SIZE_MAX-64]`.
+- **Suggested fix:** reject negative or `uint64_t(st.st_size) > SIZE_MAX - SIMDJSON_PADDING` before casting/adding, returning an invalid map; guard the Windows round-up too.
+- **Confidence:** high on code; impact limited to 32-bit POSIX with multi-GiB files.
+
+### M4-W3-14: `padded_input` on empty input claims padding over a null/unchecked buffer (P2/P3, bug/memory safety)
+- **Location:** `include/simdjson/padded_string_view-inl.h:179-197` and `:225-230`.
+- **Evidence:** `padded_input(std::string_view sv)` / `padded_input(const char* data, size_t length)` call `needs_allocation(...)`; `needs_allocation` returns `false` immediately when `len == 0` (`:226`). The constructors then store `padded_string_view(sv.data(), 0, 0 + SIMDJSON_PADDING)` (`:184-185`, `:194-195`). `padded_input(std::string_view{})` creates a view over `data() == nullptr` with `capacity() == 64`; `padded_input("", 0)` at a buffer ending on a page boundary claims 64 readable bytes without the page-crossing check given to non-empty views. Any caller passing the resulting view to `parse` can load up to 64 bytes past null or an unmapped address. Distinct from M4-W1-03 (padded_memory_map) and the lead (a) default-constructed padded_string (stage1 empty short-circuit verified).
+- **Suggested fix:** treat `len == 0` like nonzero: reject `buf == nullptr`, and either return capacity 0 or run the page-crossing check with `padding` and allocate an empty `padded_string` if the bytes are not safely in the current page.
+- **Confidence:** medium-high on code; did not finish tracing whether every parse entry rejects `data() == nullptr` before stage 1.
+
+### M4-W3-15: 64-bit MinGW `padded_string::load` limited to 2 GiB (32-bit `long` fseek/ftell) (P3, portability)
+- **Location:** `include/simdjson/padded_string-inl.h:192-213` and `:250-271`; `include/simdjson/portability.h:21-22`.
+- **Evidence:** the large-file path is `#if SIMDJSON_VISUAL_STUDIO && !SIMDJSON_IS_32BITS` using `_fseeki64`/`_ftelli64`; `SIMDJSON_VISUAL_STUDIO` is defined only under `_MSC_VER` (`portability.h:21`). On 64-bit MinGW (`_WIN32`, `__GNUC__`, no `_MSC_VER`) the `#else` branch compiles `std::fseek`/`std::ftell` with 32-bit `long` (LLP64), and lines 209/267 reject `llen == LONG_MAX`; files >= `LONG_MAX` return `IO_ERROR` even though `padded_string.h:133-134` warns only about 32-bit systems.
+- **Suggested fix:** use `#if defined(_WIN32) && !SIMDJSON_IS_32BITS` for `_fseeki64`/`_ftelli64` (MSVC, clang-cl, MinGW provide them via CRT), keeping `fseek`/`ftell` for POSIX and 32-bit.
+- **Confidence:** high on preprocessor logic; functional file-size limit, not a crash.
+
+### M4-W3-16: `SIMDJSON_DEBUG_BLOCK` expands to undefined macro names (P3, macro bug; currently unused in tree)
+- **Location:** `include/simdjson/common_defs.h:70-79`.
+- **Evidence:** under GCC/Clang, `#define SIMDJSON_DEBUG_BLOCK(name, block) BEGIN_DEBUG_BLOCK(name); block; END_DEBUG_BLOCK(name);` expands to unprefixed `BEGIN_DEBUG_BLOCK` / `END_DEBUG_BLOCK` (the real macros are `SIMDJSON_BEGIN_DEBUG_BLOCK` / `SIMDJSON_END_DEBUG_BLOCK`), so any use fails to compile. `grep` confirms no in-tree callers.
+- **Suggested fix:** use `SIMDJSON_BEGIN_DEBUG_BLOCK(name)` / `SIMDJSON_END_DEBUG_BLOCK(name)` and wrap in `do { ... } while (0)`.
+- **Confidence:** high (static text); low practical impact.
+
+### C7 clean areas
+- `jsonpathutil.h`: `parse_json_pointer_array_index` overflow guard exact (`array_index > (SIZE_MAX - digit)/10`), signed/unsigned char digit conversion safe; `get_next_key_and_json_path`, `split_json_path`, `parse_wildcard_json_path` bounds consistent. `padded_string_view-inl.h`: `slice_at` overflow guards, padding/underflow checks, `remove_utf8_bom`, `pad`/`pad_with_reserve`, `needs_allocation` modulo/uintptr arithmetic. `padded_string-inl.h`: `allocate_padded_buffer` overflow check, `append` overflow check, builder `reserve` overflow guards, Windows `size == 0`/32-bit guard, POSIX zero-size returns invalid cleanly. `json_string_builder-inl.h` partial: `capacity_check` overflow, 6x guards, integer-array bounds, string range bounds, `grow_buffer`/`move_to`. `convert-inl.h` partial: direct buffer length/capacity guards. C7 did not run the compile-file matrix (covered by D3 in wave 4) and did not finish fractured_json/reflected builder/MSVC/signedness sweeps.
